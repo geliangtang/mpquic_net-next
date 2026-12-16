@@ -109,7 +109,7 @@ static struct quic_stream *quic_stream_create(struct quic_stream_table *streams,
 	 * opened.
 	 */
 	while (stream_id <= max_stream_id) {
-		stream = kzalloc_obj(*stream, gfp);
+		stream = kzalloc(sizeof(*stream), gfp);
 		if (!stream)
 			goto free;
 
@@ -210,6 +210,8 @@ bool quic_stream_id_exceeds(struct quic_stream_table *streams, s64 stream_id,
 	}
 
 	if (quic_stream_id_uni(stream_id)) {
+		if (stream_id < streams->send.next_uni_stream_id)
+			return false;
 		if (stream_id > streams->send.max_uni_stream_id)
 			return true;
 		stream_id -= streams->send.next_uni_stream_id;
@@ -218,6 +220,8 @@ bool quic_stream_id_exceeds(struct quic_stream_table *streams, s64 stream_id,
 		return nstreams + streams->send.streams_uni > QUIC_MAX_STREAMS;
 	}
 
+	if (stream_id < streams->send.next_bidi_stream_id)
+		return false;
 	if (stream_id > streams->send.max_bidi_stream_id)
 		return true;
 	stream_id -= streams->send.next_bidi_stream_id;
@@ -351,7 +355,8 @@ int quic_stream_init(struct quic_stream_table *streams)
 	struct hlist_head *head;
 	int i;
 
-	head = kmalloc_objs(*head, QUIC_STREAM_HT_SIZE, GFP_KERNEL_ACCOUNT);
+	head = kmalloc_array(QUIC_STREAM_HT_SIZE, sizeof(*head),
+			     GFP_KERNEL_ACCOUNT);
 	if (!head)
 		return -ENOMEM;
 	for (i = 0; i < QUIC_STREAM_HT_SIZE; i++)

@@ -25,6 +25,19 @@ static void quic_enter_memory_pressure(struct sock *sk)
 	WRITE_ONCE(quic_memory_pressure, 1);
 }
 
+/* Check and optionally charge receive memory for a QUIC socket.
+ * Equivalent to sk_rmem_schedule().
+ */
+bool quic_sk_rmem_schedule(struct sock *sk, int size)
+{
+	int delta;
+
+	if (!sk_has_account(sk))
+		return true;
+	delta = size - sk->sk_forward_alloc;
+	return delta <= 0 || __sk_mem_schedule(sk, delta, SK_MEM_RECV);
+}
+
 /* Check if a matching request sock already exists. Match is based on
  * source/destination addresses and DCID.
  */
@@ -53,7 +66,7 @@ struct quic_request_sock *quic_request_sock_create(struct sock *sk,
 	if (sk_acceptq_is_full(sk)) /* Refuse if accept queue full. */
 		return ERR_PTR(-ENOBUFS);
 
-	req = kmalloc_obj(*req, gfp);
+	req = kmalloc(sizeof(*req), gfp);
 	if (!req)
 		return ERR_PTR(-ENOMEM);
 
@@ -90,7 +103,7 @@ int quic_request_sock_backlog_tail(struct sock *sk,
 	 */
 	skb_orphan(skb);
 	limit =  max_t(u32, limit, QUIC_MIN_UDP_PAYLOAD * 4);
-	if (req->blen + len > limit || !__sk_rmem_schedule(sk, len, false)) {
+	if (req->blen + len > limit || !quic_sk_rmem_schedule(sk, len)) {
 		QUIC_INC_STATS(sock_net(sk), QUIC_MIB_PKT_RCVDROP);
 		kfree_skb(skb);
 		return -ENOBUFS;
@@ -196,15 +209,15 @@ begin:
 		if (net != sock_net(tmp))
 			continue;
 		paths = quic_paths(tmp);
-		odcid = quic_path_orig_dcid(paths);
 
-		/* Protect path[0] reads with seqcount retry to detect torn
-		 * reads during concurrent quic_path_swap(). The seqcount
-		 * ensures we either see a consistent old or new path, never
-		 * a mix of both.
+		/* Protect path[0] and retry/retry_dcid reads with seqcount
+		 * retry to detect torn reads during a concurrent
+		 * quic_path_swap() or Retry update. The seqcount ensures we
+		 * either see a consistent old or new value, never a mix.
 		 */
 		do {
 			seq = read_seqcount_begin(&paths->path_seq);
+			odcid = quic_path_orig_dcid(paths);
 			path_sa = quic_path_saddr(paths, 0);
 			path_da = quic_path_daddr(paths, 0);
 			match = (quic_cmp_sk_addr(tmp, path_sa, sa) &&
@@ -373,7 +386,7 @@ static void quic_write_space(struct sock *sk)
 	wq = rcu_dereference(sk->sk_wq);
 	if (skwq_has_sleeper(wq))
 		wake_up_interruptible_sync_poll(&wq->wait, mask);
-	sk_wake_async_rcu(sk, SOCK_WAKE_SPACE, POLL_OUT);
+	sk_wake_async(sk, SOCK_WAKE_SPACE, POLL_OUT);
 	rcu_read_unlock();
 }
 
@@ -405,6 +418,7 @@ static void quic_sock_fetch_transport_param(struct sock *sk,
 	quic_stream_get_param(quic_streams(sk), p);
 }
 
+#ifndef LINUX_KERNEL_NO_e1d001fa5b47
 static int quic_ioctl(struct sock *sk, int cmd, int *karg)
 {
 	int err = 0;
@@ -441,6 +455,44 @@ static int quic_ioctl(struct sock *sk, int cmd, int *karg)
 	release_sock(sk);
 	return err;
 }
+#else
+static int quic_ioctl(struct sock *sk, int cmd, unsigned long arg)
+{
+	int err = 0;
+
+	lock_sock(sk);
+
+	switch (cmd) {
+	case SIOCINQ:
+		if (quic_is_listen(sk)) {
+			err = -EINVAL;
+			break;
+		}
+		err = put_user(quic_inq(sk)->unread_bytes, (int __user *)arg);
+		break;
+	case SIOCOUTQ:
+		if (quic_is_listen(sk)) {
+			err = -EINVAL;
+			break;
+		}
+		err = put_user(quic_outq(sk)->unacked_bytes, (int __user *)arg);
+		break;
+	case SIOCOUTQNSD:
+		if (quic_is_listen(sk)) {
+			err = -EINVAL;
+			break;
+		}
+		err = put_user(quic_outq(sk)->unsent_bytes, (int __user *)arg);
+		break;
+	default:
+		err = -ENOIOCTLCMD;
+		break;
+	}
+
+	release_sock(sk);
+	return err;
+}
+#endif
 
 static void quic_crypto_free_work(struct work_struct *w)
 {
@@ -503,7 +555,7 @@ static int quic_init_sock(struct sock *sk)
 
 	/* Allocate pnspace structures for each packet number space. */
 	for (i = 0; i < QUIC_PNSPACE_MAX; i++) {
-		space = kzalloc_obj(*space);
+		space = kzalloc(sizeof(*space), GFP_KERNEL);
 		if (!space)
 			return -ENOMEM;
 		if (quic_pnspace_init(space)) {
@@ -515,7 +567,7 @@ static int quic_init_sock(struct sock *sk)
 
 	/* Allocate crypto structures for each encryption level. */
 	for (i = 0; i < QUIC_CRYPTO_MAX; i++) {
-		crypto = kzalloc_obj(*crypto);
+		crypto = kzalloc(sizeof(*crypto), GFP_KERNEL);
 		if (!crypto)
 			return -ENOMEM;
 		INIT_WORK(&crypto->work, quic_crypto_free_work);
@@ -530,10 +582,13 @@ static void quic_destroy_sock(struct sock *sk)
 	struct quic_pnspace *space;
 	u8 i;
 
+	/* Destroy runs unlocked: flush work and stop timers before freeing the
+	 * queues, so skb destructors cannot race the memory uncharge.
+	 */
+	quic_packet_free(sk);
+	quic_timer_free(sk);
 	quic_outq_free(sk);
 	quic_inq_free(sk);
-	quic_timer_free(sk);
-	quic_packet_free(sk);
 
 	for (i = 0; i < QUIC_PNSPACE_MAX; i++) {
 		space = quic_pnspace(sk, i);
@@ -558,8 +613,12 @@ static void quic_destroy_sock(struct sock *sk)
 	sock_prot_inuse_add(sock_net(sk), sk->sk_prot, -1);
 }
 
+#ifndef LINUX_KERNEL_NO_449f68f8fffa
 static int quic_bind(struct sock *sk, struct sockaddr_unsized *addr,
 		     int addr_len)
+#else
+static int quic_bind(struct sock *sk, struct sockaddr *addr, int addr_len)
+#endif
 {
 	struct quic_path_group *paths = quic_paths(sk);
 	union quic_addr *sa, a;
@@ -589,8 +648,12 @@ out:
 	return err;
 }
 
+#ifndef LINUX_KERNEL_NO_449f68f8fffa
 static int quic_connect(struct sock *sk, struct sockaddr_unsized *addr,
 			int addr_len)
+#else
+static int quic_connect(struct sock *sk, struct sockaddr *addr, int addr_len)
+#endif
 {
 	struct quic_crypto *crypto = quic_crypto(sk, QUIC_CRYPTO_INITIAL);
 	struct quic_conn_id_set *source = quic_source(sk);
@@ -612,24 +675,6 @@ static int quic_connect(struct sock *sk, struct sockaddr_unsized *addr,
 	if (err)
 		goto out;
 
-	/* Set destination address and resolve route (may also auto-set source
-	 * address).
-	 */
-	quic_path_set_daddr(paths, 0, &a);
-	__sk_dst_reset(sk);
-	err = quic_packet_route(sk);
-	if (err)
-		goto out;
-	quic_set_sk_addr(sk, &a, false);
-
-	sa = quic_path_saddr(paths, 0);
-	if (!sa->v4.sin_port) { /* Auto-bind if not already bound. */
-		err = quic_path_bind(sk, paths, 0);
-		if (err)
-			goto out;
-	}
-	quic_set_sk_addr(sk, sa, true);
-
 	/* Generate and add destination and source connection IDs. */
 	quic_conn_id_generate(&conn_id);
 	err = quic_conn_id_add(dest, &conn_id, 0, NULL, gfp);
@@ -642,6 +687,24 @@ static int quic_connect(struct sock *sk, struct sockaddr_unsized *addr,
 	if (err)
 		goto free;
 	active = quic_conn_id_active(dest);
+
+	/* Set destination address and resolve route (may also auto-set source
+	 * address).
+	 */
+	quic_path_set_daddr(paths, 0, &a);
+	__sk_dst_reset(sk);
+	err = quic_packet_config(sk, QUIC_CRYPTO_APP, 0);
+	if (err)
+		goto free;
+	quic_set_sk_addr(sk, &a, false);
+
+	sa = quic_path_saddr(paths, 0);
+	if (!sa->v4.sin_port) { /* Auto-bind if not already bound. */
+		err = quic_path_bind(sk, paths, 0);
+		if (err)
+			goto free;
+	}
+	quic_set_sk_addr(sk, sa, true);
 
 	/* Install initial encryption keys for handshake. */
 	err = quic_crypto_set_cipher(crypto, TLS_CIPHER_AES_GCM_128);
@@ -727,6 +790,10 @@ static int quic_hash(struct sock *sk)
 			if (!sk->sk_reuseport || !nsk->sk_reuseport)
 				goto out;
 
+			if (sk->sk_family != nsk->sk_family ||
+			    ipv6_only_sock(sk) != ipv6_only_sock(nsk))
+				goto out;
+
 			/* Support SO_REUSEPORT: allow multiple sockets with
 			 * same addr/port/ALPNs.
 			 */
@@ -793,8 +860,8 @@ out:
 	spin_unlock_bh(&head->lock);
 }
 
-static inline void quic_copy_common(void *dst, size_t dlen, const void *src,
-				    size_t slen)
+static void quic_copy_common(void *dst, size_t dlen, const void *src,
+			     size_t slen)
 {
 	size_t len = min_t(size_t, dlen, slen);
 
@@ -806,6 +873,10 @@ static inline void quic_copy_common(void *dst, size_t dlen, const void *src,
 #define QUIC_MSG_STREAM_FLAGS \
 	(MSG_QUIC_STREAM_NEW | MSG_QUIC_STREAM_FIN | MSG_QUIC_STREAM_UNI | \
 	 MSG_QUIC_STREAM_DONTWAIT | MSG_QUIC_STREAM_SNDBLOCK)
+
+#ifndef MSG_SPLICE_PAGES
+#define MSG_SPLICE_PAGES 0
+#endif
 
 #define QUIC_MSG_FLAGS \
 	(QUIC_MSG_STREAM_FLAGS | MSG_BATCH | MSG_MORE | MSG_DONTWAIT | \
@@ -824,9 +895,6 @@ static int quic_msghdr_parse(struct sock *sk, struct msghdr *msg,
 
 	if (msg->msg_flags & ~QUIC_MSG_FLAGS) /* Reject unsupported flags. */
 		return -EINVAL;
-
-	if (quic_is_closed(sk) || quic_is_listen(sk))
-		return -EPIPE;
 
 	sinfo->stream_id = -1;
 	/* Iterate over control messages and parse QUIC-level metadata. */
@@ -854,6 +922,12 @@ static int quic_msghdr_parse(struct sock *sk, struct msghdr *msg,
 			return -EINVAL;
 		}
 	}
+
+	/* Checked after parsing so has_hinfo is known: the caller skips
+	 * sk_stream_error()/SIGPIPE for a handshake send on a closed socket.
+	 */
+	if (quic_is_closed(sk) || quic_is_listen(sk))
+		return -EPIPE;
 
 	if (*has_hinfo) /* Handshake metadata present; skip stream handling. */
 		return 0;
@@ -887,7 +961,8 @@ static bool quic_sock_stream_available(struct sock *sk, s64 stream_id,
 				       u32 flags, gfp_t gfp)
 {
 	struct quic_stream_table *streams = quic_streams(sk);
-	u8 type, blocked;
+	u8 blocked;
+	u16 type;
 
 	if (!quic_stream_id_exceeds(streams, stream_id, true))
 		return true;
@@ -1043,17 +1118,25 @@ static int quic_wait_for_send(struct sock *sk, long *timeo, int len)
 			break;
 		}
 		wspace = (len <= sk_stream_wspace(sk));
-		if (wspace && sk_wmem_schedule(sk, len))
-			break;
+		if (wspace) {
+			/* Memcg charge may sleep; run it as TASK_RUNNING. */
+			__set_current_state(TASK_RUNNING);
+			if (sk_wmem_schedule(sk, len))
+				break;
+		}
 
+		if (sk->sk_socket)
+			set_bit(SOCK_NOSPACE, &sk->sk_socket->flags);
 		release_sock(sk);
 		if (wspace) {
 			/* Memory pressure, not lack of buffer space: no wakeup
 			 * is coming, so poll with a bounded timeout.
 			 */
-			vm_wait = get_random_u32_below(HZ / 5) + 2;
+			vm_wait = ((u64)get_random_u32() * (HZ / 5)) >> 32;
+			vm_wait += 2;
 			if (vm_wait > *timeo)
 				vm_wait = *timeo;
+			set_current_state(TASK_INTERRUPTIBLE);
 			vm_wait -= schedule_timeout(vm_wait);
 			if (*timeo != MAX_SCHEDULE_TIMEOUT)
 				*timeo -= vm_wait;
@@ -1084,7 +1167,7 @@ static bool quic_sock_stream_writable(struct sock *sk,
 /* Wait until a QUIC stream is writable for sending data. */
 static int quic_wait_for_stream_send(struct sock *sk,
 				     struct quic_stream *stream,
-				     u32 flags, long *timeo, int len)
+				     long *timeo, int len)
 {
 	struct quic_stream_table *streams = quic_streams(sk);
 	s64 stream_id = stream->id;
@@ -1120,18 +1203,26 @@ static int quic_wait_for_stream_send(struct sock *sk,
 			break;
 		}
 		wspace = (len <= quic_outq_wspace(sk, stream));
-		if (wspace && sk_wmem_schedule(sk, len))
-			break;
+		if (wspace) {
+			/* Memcg charge may sleep; run it as TASK_RUNNING. */
+			__set_current_state(TASK_RUNNING);
+			if (sk_wmem_schedule(sk, len))
+				break;
+		}
 
+		if (sk->sk_socket)
+			set_bit(SOCK_NOSPACE, &sk->sk_socket->flags);
 		release_sock(sk);
 		if (wspace) {
 			/* Buffer space and flow control allow the send, so the
 			 * block is memory pressure: no wakeup is coming, poll
 			 * with a bounded timeout.
 			 */
-			vm_wait = get_random_u32_below(HZ / 5) + 2;
+			vm_wait = ((u64)get_random_u32() * (HZ / 5)) >> 32;
+			vm_wait += 2;
 			if (vm_wait > *timeo)
 				vm_wait = *timeo;
+			set_current_state(TASK_INTERRUPTIBLE);
 			vm_wait -= schedule_timeout(vm_wait);
 			if (*timeo != MAX_SCHEDULE_TIMEOUT)
 				*timeo -= vm_wait;
@@ -1187,11 +1278,6 @@ static int quic_sendmsg(struct sock *sk, struct msghdr *msg, size_t msg_len)
 			goto err;
 		}
 		crypto = quic_crypto(sk, level);
-		if (!crypto->send_ready) {
-			/* Cannot send until crypto keys are ready. */
-			err = -EINVAL;
-			goto err;
-		}
 		if (!msg_len) {
 			err = -EMSGSIZE;
 			goto err;
@@ -1218,6 +1304,13 @@ static int quic_sendmsg(struct sock *sk, struct msghdr *msg, size_t msg_len)
 						goto err;
 					goto out;
 				}
+			}
+			if (!crypto->send_ready) {
+				if (!bytes) {
+					err = -EINVAL;
+					goto err;
+				}
+				goto out;
 			}
 			/* Set packet context (overhead, MSS, etc.) before
 			 * fragmentation.
@@ -1298,6 +1391,14 @@ static int quic_sendmsg(struct sock *sk, struct msghdr *msg, size_t msg_len)
 	}
 
 	/* Stream Messages Send Path. */
+	if (!msg_len) { /* Allow stream FIN without data. */
+		if (!(sinfo.stream_flags & MSG_QUIC_STREAM_FIN)) {
+			err = -EMSGSIZE;
+			goto err;
+		}
+		len = 0;
+	}
+
 	stream = quic_sock_send_stream(sk, &sinfo);
 	if (IS_ERR(stream)) {
 		err = PTR_ERR(stream);
@@ -1308,23 +1409,15 @@ static int quic_sendmsg(struct sock *sk, struct msghdr *msg, size_t msg_len)
 	msginfo.stream = stream;
 	msginfo.msg = &msg->msg_iter;
 	msginfo.flags = sinfo.stream_flags;
-	flags |= sinfo.stream_flags;
-
-	if (!msg_len) { /* Allow stream FIN without data. */
-		if (!(sinfo.stream_flags & MSG_QUIC_STREAM_FIN)) {
-			err = -EMSGSIZE;
-			goto err;
-		}
-		len = 0;
-	}
 
 	do {
-		if (!quic_sock_stream_writable(sk, stream, flags, len, gfp)) {
+		if (!quic_sock_stream_writable(sk, stream, sinfo.stream_flags,
+					       len, gfp)) {
 			if (outq->force_delay) {
 				outq->force_delay = 0;
 				quic_outq_transmit(sk, gfp);
 			}
-			err = quic_wait_for_stream_send(sk, stream, flags,
+			err = quic_wait_for_stream_send(sk, stream,
 							&timeo, len);
 			if (err) {
 				/* Return -ENOSPC (flow control limit hit) only
@@ -1399,12 +1492,21 @@ err:
 	return err;
 }
 
+/* Wake only for receive-side events; ignore EPOLLOUT write-space wakeups. */
+static int quic_recv_wake_function(wait_queue_entry_t *wait, unsigned int mode,
+				   int sync, void *key)
+{
+	if (key && !(key_to_poll(key) & (EPOLLIN | EPOLLERR)))
+		return 0;
+	return autoremove_wake_function(wait, mode, sync, key);
+}
+
 /* Wait for an incoming QUIC packet. */
 static int quic_wait_for_packet(struct sock *sk, struct list_head *head,
 				u32 flags)
 {
 	long timeo = sock_rcvtimeo(sk, flags & MSG_DONTWAIT);
-	DEFINE_WAIT(wait);
+	DEFINE_WAIT_FUNC(wait, quic_recv_wake_function);
 	int err = 0;
 
 	if (quic_is_listen(sk))
@@ -1441,8 +1543,13 @@ static int quic_wait_for_packet(struct sock *sk, struct list_head *head,
 	return err;
 }
 
+#ifndef LINUX_KERNEL_NO_8341c989ac77
 static int quic_recvmsg(struct sock *sk, struct msghdr *msg, size_t msg_len,
 			int flags)
+#else
+static int quic_recvmsg(struct sock *sk, struct msghdr *msg, size_t msg_len,
+			int flags, int *addr_len)
+#endif
 {
 	u32 copy, copied = 0, freed = 0, len = 0, bytes = 0;
 	struct quic_inqueue *inq = quic_inq(sk);
@@ -1453,9 +1560,6 @@ static int quic_recvmsg(struct sock *sk, struct msghdr *msg, size_t msg_len,
 	struct list_head *head;
 	s64 stream_id = -1;
 	int err, fin;
-
-	if (unlikely(flags & MSG_ERRQUEUE))
-		return inet_recv_error(sk, msg, msg_len);
 
 	lock_sock(sk);
 
@@ -1640,17 +1744,43 @@ static int quic_accept_sock_init(struct sock *nsk, struct sock *sk)
 	struct ipv6_pinfo *nnp;
 	int err;
 
+	nsk->sk_incoming_cpu = raw_smp_processor_id();
 	ninet->inet_opt = NULL;
 	ninet->mc_list = NULL;
+	ninet->uc_ttl = -1;
 	if (!quic_pf_ipv4(sk)) { /* Set IPv6 state if applicable. */
 		ninet->pinet6 = &((struct quic6_sock *)nsk)->inet6;
+#ifndef LINUX_KERNEL_NO_1c17f4373d4d
 		ninet->ipv6_fl_list = NULL;
 
 		nnp = inet6_sk(nsk);
+#else
+
+		nnp = inet6_sk(nsk);
+		nnp->ipv6_fl_list = NULL;
+#endif
 		nnp->ipv6_mc_list = NULL;
 		nnp->ipv6_ac_list = NULL;
+		nnp->hop_limit = -1;
 		nnp->opt = NULL;
 	}
+
+	/* Copy socket metadata. */
+	nsk->sk_type = sk->sk_type;
+	nsk->sk_flags = sk->sk_flags;
+	nsk->sk_protocol = IPPROTO_QUIC;
+	nsk->sk_backlog_rcv = sk->sk_prot->backlog_rcv;
+	nsk->sk_max_ack_backlog = sk->sk_max_ack_backlog;
+
+	nsk->sk_userlocks = sk->sk_userlocks;
+	nsk->sk_sndbuf = sk->sk_sndbuf;
+	nsk->sk_rcvbuf = sk->sk_rcvbuf;
+	nsk->sk_rcvtimeo = sk->sk_rcvtimeo;
+	nsk->sk_sndtimeo = sk->sk_sndtimeo;
+	nsk->sk_bound_dev_if = sk->sk_bound_dev_if;
+	nsk->sk_uid = sk->sk_uid;
+
+	inet_sk(nsk)->pmtudisc = inet_sk(sk)->pmtudisc;
 
 	err = quic_init_sock(nsk);
 	if (err)
@@ -1658,6 +1788,11 @@ static int quic_accept_sock_init(struct sock *nsk, struct sock *sk)
 
 	/* Duplicate ALPN from listen to accept socket for handshake. */
 	if (quic_data_dup(quic_alpn(nsk), alpn->data, alpn->len, GFP_KERNEL))
+		return -ENOMEM;
+
+	/* Inherit the server session-ticket master key, if configured. */
+	if (quic_data_dup(quic_ticket(nsk), quic_ticket(sk)->data,
+			  quic_ticket(sk)->len, GFP_KERNEL))
 		return -ENOMEM;
 
 	memcpy(quic_crypto(nsk, QUIC_CRYPTO_INITIAL)->tx_secret[1],
@@ -1696,15 +1831,6 @@ static int quic_accept_sock_setup(struct sock *sk,
 	quic_set_sk_addr(sk, &req->daddr, true);
 
 	lock_sock_nested(sk, SINGLE_DEPTH_NESTING);
-	/* Set destination address and resolve route (may also auto-set source
-	 * address).
-	 */
-	quic_path_set_daddr(paths, 0, &req->saddr);
-	err = quic_packet_route(sk);
-	if (err)
-		goto out;
-	quic_set_sk_addr(sk, &req->saddr, false);
-
 	/* Generate and add destination and source connection IDs. */
 	quic_conn_id_generate(&conn_id);
 	err = quic_conn_id_add(quic_source(sk), &conn_id, 0, sk, gfp);
@@ -1713,6 +1839,15 @@ static int quic_accept_sock_setup(struct sock *sk,
 	err = quic_conn_id_add(quic_dest(sk), &req->scid, 0, NULL, gfp);
 	if (err)
 		goto out;
+
+	/* Set destination address and resolve route (may also auto-set source
+	 * address).
+	 */
+	quic_path_set_daddr(paths, 0, &req->saddr);
+	err = quic_packet_config(sk, QUIC_CRYPTO_APP, 0);
+	if (err)
+		goto out;
+	quic_set_sk_addr(sk, &req->saddr, false);
 
 	/* Install initial encryption keys for handshake. */
 	err = quic_crypto_set_cipher(crypto, TLS_CIPHER_AES_GCM_128);
@@ -1759,8 +1894,16 @@ out:
 	return err;
 }
 
+#ifndef LINUX_KERNEL_NO_92ef0fd55ac8
 static struct sock *quic_accept(struct sock *sk, struct proto_accept_arg *arg)
 {
+	int flags = arg->flags, *errp = &arg->err;
+	bool kern = arg->kern;
+#else
+static struct sock *quic_accept(struct sock *sk, int flags, int *errp,
+				bool kern)
+{
+#endif
 	struct quic_request_sock *req;
 	struct sock *nsk = NULL;
 	int err = -EINVAL;
@@ -1770,28 +1913,17 @@ static struct sock *quic_accept(struct sock *sk, struct proto_accept_arg *arg)
 	if (!quic_is_listen(sk))
 		goto out;
 
-	err = quic_wait_for_accept(sk, arg->flags);
+	err = quic_wait_for_accept(sk, flags);
 	if (err)
 		goto out;
 
-	nsk = sk_clone(sk, GFP_KERNEL, false);
+	nsk = sk_alloc(sock_net(sk), sk->sk_family, GFP_KERNEL, sk->sk_prot,
+		       kern);
 	if (!nsk) {
 		err = -ENOMEM;
 		goto out;
 	}
-
-	/* Clear QUIC-specific fields only (between inet_sock and ipv6_pinfo).
-	 * For IPv6 sockets, ipv6_pinfo was copied by sk_clone() and must be
-	 * preserved, though some pointers need special handling.
-	 */
-	memset((void *)nsk + sizeof(struct inet_sock), 0,
-	       sizeof(struct quic_sock) - sizeof(struct inet_sock));
-
-	/* sk_clone() increments sockets_allocated. quic_init_sock() will
-	 * account it again, so undo the extra increment.
-	 */
-	sk_sockets_allocated_dec(nsk);
-	sock_put(nsk); /* sk_clone() increments refcnt to 2; drop the extra. */
+	sock_init_data(NULL, nsk);
 
 	req = list_first_entry(quic_reqs(sk), struct quic_request_sock, list);
 
@@ -1813,7 +1945,7 @@ static struct sock *quic_accept(struct sock *sk, struct proto_accept_arg *arg)
 	quic_request_sock_free(sk, req);
 out:
 	release_sock(sk);
-	arg->err = err;
+	*errp = err;
 	return nsk;
 free:
 	quic_set_state(nsk, QUIC_SS_CLOSED);
@@ -1956,7 +2088,7 @@ static int quic_sock_set_connection_id(struct sock *sk, void *kopt, u32 len)
 		number = info.prior_to;
 		last = quic_conn_id_last_number(id_set);
 		first = quic_conn_id_first_number(id_set);
-		if (number > last || number <= first ||
+		if (number > last || number < first ||
 		    number - first > id_set->max_count ||
 		    number + id_set->max_count > U32_MAX)
 			return -EINVAL;
@@ -1969,6 +2101,8 @@ static int quic_sock_set_connection_id(struct sock *sk, void *kopt, u32 len)
 		 * partial transmit failure below.
 		 */
 		if (info.active < quic_conn_id_number(active))
+			return -EINVAL;
+		if (info.active > quic_conn_id_last_number(id_set))
 			return -EINVAL;
 		/* The active ID must not fall in the retirement range;
 		 * otherwise the transmit loop would free it.
@@ -2051,6 +2185,13 @@ static int quic_sock_connection_migrate(struct sock *sk, struct sockaddr *addr,
 		return 0;
 	}
 
+	/* rfc9000#section-9:
+	 *
+	 * An endpoint MUST NOT initiate connection migration before the
+	 * handshake is confirmed.
+	 */
+	if (!quic_is_confirmed(sk))
+		return -EAGAIN;
 	/* Migration requires matching address family. */
 	if (a.sa.sa_family != quic_path_saddr(paths, 0)->sa.sa_family)
 		return -EINVAL;
@@ -2067,10 +2208,10 @@ static int quic_sock_connection_migrate(struct sock *sk, struct sockaddr *addr,
 	}
 	/* Set path 1 destination addr same as path 0 and configure routing. */
 	quic_path_set_daddr(paths, 1, quic_path_daddr(paths, 0));
-	if (quic_packet_config(sk, QUIC_CRYPTO_APP, 1)) {
-		err = -EINVAL;
+	__sk_dst_reset(sk);
+	err = quic_packet_config(sk, QUIC_CRYPTO_APP, 1);
+	if (err)
 		goto err;
-	}
 	/* Start connection migration using new path. */
 	err = quic_outq_probe_path_alt(sk, false, GFP_KERNEL);
 	if (err)
@@ -2091,6 +2232,9 @@ static int quic_sock_key_update(struct sock *sk, void *kopt, u32 optlen)
 	/* rfc9001#section-6.1: no key update before handshake confirmation. */
 	if (!quic_is_confirmed(sk))
 		return -EAGAIN;
+	/* A key update cannot complete with 1-RTT encryption disabled. */
+	if (!quic_packet(sk)->taglen)
+		return -EINVAL;
 
 	/* Cannot re-install key while async crypto is in progress. */
 	if (unlikely(atomic_read(&crypto->async_pending[!crypto->key_phase])))
@@ -2194,7 +2338,7 @@ static int quic_sock_set_transport_param(struct sock *sk, void *kopt, u32 len)
 	struct quic_transport_param param = {}, p = {};
 	int err;
 
-	if (quic_is_established(sk))
+	if (quic_crypto(sk, QUIC_CRYPTO_INITIAL)->send_offset)
 		return -EINVAL;
 
 	quic_copy_common(&p, sizeof(p), kopt, len);
@@ -2272,7 +2416,7 @@ static int quic_sock_set_config(struct sock *sk, void *kopt, u32 len)
 	struct quic_config config = {}, c = {};
 	int err;
 
-	if (quic_is_established(sk))
+	if (quic_crypto(sk, QUIC_CRYPTO_INITIAL)->send_offset)
 		return -EINVAL;
 
 	quic_copy_common(&c, sizeof(c), kopt, len);
@@ -2306,9 +2450,10 @@ static int quic_sock_set_alpn(struct sock *sk, u8 *data, u32 len)
 		return -ENOMEM;
 
 	err = quic_data_from_string(&tmp, data, len);
-	if (err) {
+	if (err || !tmp.len) {
+		/* Reject an empty (whitespace-only) ALPN. */
 		quic_data_free(&tmp);
-		return err;
+		return err ?: -EINVAL;
 	}
 
 	kfree(alpns->data);
@@ -2365,13 +2510,18 @@ static int quic_sock_set_transport_params_ext(struct sock *sk, u8 *p, u32 len)
 		errcode = QUIC_TRANSPORT_ERROR_TRANSPORT_PARAM;
 		if (err == -EPROTONOSUPPORT)
 			errcode = QUIC_TRANSPORT_ERROR_VERSION_NEGOTIATION;
-		quic_outq_transmit_close(sk, 0, errcode, QUIC_CRYPTO_INITIAL);
+		else if (err == -EACCES)
+			errcode = QUIC_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+		quic_outq_transmit_close(sk, 0, errcode);
 		return err;
 	}
 
 	quic_sock_apply_transport_param(sk, &param);
 	return 0;
 }
+
+/* rfc8446#section-6: missing_extension alert, sent as a CRYPTO_ERROR. */
+#define TLS_ALERT_MISSING_EXTENSION	109
 
 static int quic_sock_set_crypto_secret(struct sock *sk, void *kopt, u32 len)
 {
@@ -2387,6 +2537,7 @@ static int quic_sock_set_crypto_secret(struct sock *sk, void *kopt, u32 len)
 	struct sk_buff *skb;
 	union quic_addr *a;
 	bool cork = false;
+	u32 errcode;
 	int err;
 
 	if (!quic_is_establishing(sk))
@@ -2406,7 +2557,8 @@ static int quic_sock_set_crypto_secret(struct sock *sk, void *kopt, u32 len)
 	}
 
 	crypto = quic_crypto(sk, s.level);
-	if ((s.send ? crypto->send_ready : crypto->recv_ready)) {
+	if (crypto->discarded ||
+	    (s.send ? crypto->send_ready : crypto->recv_ready)) {
 		memzero_explicit(s.secret, sizeof(s.secret));
 		return -EINVAL;
 	}
@@ -2419,13 +2571,15 @@ static int quic_sock_set_crypto_secret(struct sock *sk, void *kopt, u32 len)
 
 	if (s.level != QUIC_CRYPTO_APP) {
 		if (s.send) { /* 0-RTT or Handshake send key is ready. */
-			/* If 0-RTT send key is ready, set data_level to EARLY.
-			 * This allows quic_outq_transmit_stream() to emit
-			 * stream frames in 0-RTT packets.
+			/* Enable 0-RTT stream frames, but only flush if the
+			 * Initial is already queued; else flushing here would
+			 * put 0-RTT packets ahead of the ClientHello.
 			 */
 			if (s.level == QUIC_CRYPTO_EARLY) {
 				outq->data_level = QUIC_CRYPTO_EARLY;
-				quic_outq_transmit(sk, gfp);
+				crypto = quic_crypto(sk, QUIC_CRYPTO_INITIAL);
+				if (crypto->send_offset)
+					quic_outq_transmit(sk, gfp);
 			}
 			return 0;
 		}
@@ -2440,6 +2594,17 @@ static int quic_sock_set_crypto_secret(struct sock *sk, void *kopt, u32 len)
 		if (quic_is_closed(sk))
 			return -EPIPE;
 		return 0;
+	}
+
+	errcode = QUIC_TRANSPORT_ERROR_INTERNAL;
+	/* rfc9001#section-8.2: require the peer's transport parameters
+	 * extension; max_udp_payload_size is 0 until it is applied.
+	 */
+	if (!outq->max_udp_payload_size) {
+		errcode = QUIC_TRANSPORT_ERROR_CRYPTO +
+			  TLS_ALERT_MISSING_EXTENSION;
+		err = -EPROTO;
+		goto err;
 	}
 
 	if (s.send) {
@@ -2461,13 +2626,13 @@ static int quic_sock_set_crypto_secret(struct sock *sk, void *kopt, u32 len)
 	quic_data_free(quic_ticket(sk));
 	quic_data_free(quic_token(sk));
 	if (!list_empty(&inq->early_list)) {
-		/* If any 0-RTT data was buffered (early_list), move it to the
-		 * main receive list (recv_list) so it becomes available to the
-		 * application.
+		/* Move buffered 0-RTT data to recv_list for delivery. Append at
+		 * the tail so it follows any handshake CRYPTO or event frames
+		 * already queued, which outrank data.
 		 */
 		list_for_each_entry(pos, &inq->early_list, list)
 			inq->unread_bytes += pos->bytes;
-		list_splice_init(&inq->early_list, &inq->recv_list);
+		list_splice_tail_init(&inq->early_list, &inq->recv_list);
 		sk->sk_data_ready(sk);
 	}
 	/* App receive key is ready; decrypt and process all buffered App/1-RTT
@@ -2519,14 +2684,11 @@ done:
 
 	/* Clean up transmitted handshake packets and disable handshake keys. */
 	quic_outq_space_discard(sk, QUIC_CRYPTO_HANDSHAKE, gfp);
-	if (paths->pref_addr) {
-		/* If a preferred address is set, bind to it to allow client
-		 * use at any time.
-		 */
-		err = quic_path_bind(sk, paths, 1);
-		if (err)
-			goto err;
-	}
+	/* Give up the preferred address if its bind fails (e.g. transient
+	 * -EAGAIN), rather than failing the established connection.
+	 */
+	if (paths->pref_addr && quic_path_bind(sk, paths, 1))
+		paths->pref_addr = 0; /* Ignore preferred address. */
 
 	/* Send NEW_TOKEN and HANDSHAKE_DONE frames (server only). */
 	err = quic_outq_transmit_frame(sk, QUIC_FRAME_NEW_TOKEN, NULL, 0, true,
@@ -2551,8 +2713,7 @@ out:
 		quic_outq_update_loss_timer(sk);
 	return 0;
 err:
-	quic_outq_transmit_close(sk, 0, QUIC_TRANSPORT_ERROR_INTERNAL,
-				 QUIC_CRYPTO_APP);
+	quic_outq_transmit_close(sk, 0, errcode);
 	return err;
 }
 
@@ -2620,6 +2781,8 @@ int quic_do_setsockopt(struct sock *sk, int optname, sockptr_t optval,
 		break;
 	case QUIC_SOCKOPT_SESSION_TICKET:
 		retval = quic_sock_set_session_ticket(sk, kopt, optlen);
+		if (kopt)
+			memzero_explicit(kopt, optlen);
 		break;
 	case QUIC_SOCKOPT_TRANSPORT_PARAM_EXT:
 		retval = quic_sock_set_transport_params_ext(sk, kopt, optlen);
@@ -2845,7 +3008,7 @@ static int quic_sock_get_session_ticket(struct sock *sk, u32 len,
 	int err;
 
 	if (quic_is_listen(sk))
-		return -EPIPE;
+		goto copy;
 
 	if (!quic_is_serv(sk)) {
 		/* For clients, retrieve the received TLS NewSessionTicket
@@ -2938,10 +3101,12 @@ int quic_do_getsockopt(struct sock *sk, int optname, sockptr_t optval,
 		       sockptr_t optlen)
 {
 	int retval = 0;
-	u32 len;
+	int len;
 
 	if (copy_from_sockptr(&len, optlen, sizeof(len)))
 		return -EFAULT;
+	if (len < 0)
+		return -EINVAL;
 
 	lock_sock(sk);
 	switch (optname) {
@@ -3116,7 +3281,9 @@ struct proto quicv6_prot = {
 	.release_cb	=  quic_release_cb,
 	.no_autobind	=  true,
 	.obj_size	= sizeof(struct quic6_sock),
+#ifndef LINUX_KERNEL_NO_f5f80e32de12
 	.ipv6_pinfo_offset	=  offsetof(struct quic6_sock, inet6),
+#endif
 	.sysctl_mem		=  sysctl_quic_mem,
 	.sysctl_rmem		=  sysctl_quic_rmem,
 	.sysctl_wmem		=  sysctl_quic_wmem,

@@ -183,7 +183,8 @@ int quic_outq_flow_control(struct sock *sk, struct quic_stream *stream,
 			   u32 bytes, bool sndblock, gfp_t gfp)
 {
 	struct quic_outqueue *outq = quic_outq(sk);
-	u8 frame, blocked = 0, transmit = 0;
+	u8 blocked = 0, transmit = 0;
+	u16 type;
 
 	/* Check connection-level flow control. */
 	if (outq->bytes + bytes <= outq->max_bytes)
@@ -193,9 +194,9 @@ int quic_outq_flow_control(struct sock *sk, struct quic_stream *stream,
 	 * max_bytes has been updated via a received MAX_DATA frame.
 	 */
 	if (!outq->max_bytes || outq->last_max_bytes < outq->max_bytes) {
-		frame = QUIC_FRAME_DATA_BLOCKED;
+		type = QUIC_FRAME_DATA_BLOCKED;
 		if (sndblock && !outq->data_blocked &&
-		    !quic_outq_transmit_frame(sk, frame, outq, 0, true, gfp)) {
+		    !quic_outq_transmit_frame(sk, type, outq, 0, true, gfp)) {
 			outq->last_max_bytes = outq->max_bytes;
 			outq->data_blocked = 1;
 			transmit = 1;
@@ -214,9 +215,9 @@ stream_out:
 	 */
 	if (!stream->send.max_bytes ||
 	    stream->send.last_max_bytes < stream->send.max_bytes) {
-		frame = QUIC_FRAME_STREAM_DATA_BLOCKED;
+		type = QUIC_FRAME_STREAM_DATA_BLOCKED;
 		if (sndblock && !stream->send.data_blocked &&
-		    !quic_outq_transmit_frame(sk, frame, stream, 0, true,
+		    !quic_outq_transmit_frame(sk, type, stream, 0, true,
 					      gfp)) {
 			stream->send.last_max_bytes = stream->send.max_bytes;
 			stream->send.data_blocked = 1;
@@ -376,7 +377,8 @@ static void quic_outq_data_wfree(int len, struct sock *sk)
 	sk_wmem_queued_add(sk, -len);
 	sk_mem_uncharge(sk, len);
 
-	if (sk_stream_wspace(sk) > 0)
+	if (sk->sk_socket && sk_stream_is_writeable(sk) &&
+	    test_and_clear_bit(SOCK_NOSPACE, &sk->sk_socket->flags))
 		sk->sk_write_space(sk);
 }
 
@@ -510,7 +512,7 @@ static u8 quic_level_prio(u8 level)
 	return level ?: QUIC_CRYPTO_MAX;
 }
 
-static u8 quic_frame_prio(u8 type)
+static u8 quic_frame_prio(u16 type)
 {
 	return !quic_frame_ping(type) * (1 + quic_frame_ack_eliciting(type));
 }
@@ -621,8 +623,8 @@ void quic_outq_packet_sent_tail(struct sock *sk, struct quic_packet_sent *sent)
 void quic_outq_transmit_probe(struct sock *sk, gfp_t gfp)
 {
 	struct quic_pnspace *space = quic_pnspace(sk, QUIC_CRYPTO_APP);
-	u32 taglen = quic_packet_taglen(quic_packet(sk));
 	struct quic_path_group *paths = quic_paths(sk);
+	u32 taglen = quic_packet(sk)->taglen;
 	struct quic_probeinfo info = {};
 	u32 pathmtu;
 
@@ -643,57 +645,70 @@ void quic_outq_transmit_probe(struct sock *sk, gfp_t gfp)
 	quic_timer_reset(sk, QUIC_TIMER_PMTU, paths->plpmtud_interval);
 }
 
-/* Queue and send a CONNECTION_CLOSE frame to terminate the connection. */
-void quic_outq_transmit_close(struct sock *sk, u8 type, u32 errcode, u8 level)
+/* Queue and send a CONNECTION_CLOSE frame to terminate the connection.
+ *
+ * rfc9000#section-10.2.3: send the close at every level we still have send
+ * keys for, so the peer can process at least one.  Keys of a level are
+ * discarded once the peer is known to process the next one.
+ */
+void quic_outq_transmit_close(struct sock *sk, u16 frame, u32 errcode)
 {
 	struct quic_outqueue *outq = quic_outq(sk);
 	struct quic_connection_close c = {};
 	gfp_t gfp = GFP_KERNEL;
+	u8 i;
 
-	c.errcode = errcode;
-	c.frame = type;
-	quic_inq_event_recv(sk, QUIC_EVENT_CONNECTION_CLOSE, &c, sizeof(c),
-			    gfp);
+	if (errcode) {
+		c.errcode = errcode;
+		c.frame = frame;
+		quic_inq_event_recv(sk, QUIC_EVENT_CONNECTION_CLOSE, &c,
+				    sizeof(c), gfp);
+		outq->close_errcode = errcode;
+		outq->close_frame = frame;
+		/* Drop any stale app-set phrase from this transport close. */
+		kfree(outq->close_phrase);
+		outq->close_phrase = NULL;
+	}
 
-	outq->close_errcode = errcode;
-	outq->close_frame = type;
+	for (i = 0; i <= QUIC_CRYPTO_HANDSHAKE; i++) {
+		if (!quic_crypto(sk, i)->send_ready)
+			continue;
+		quic_outq_transmit_frame(sk, QUIC_FRAME_CONNECTION_CLOSE, &i, 0,
+					 true, gfp);
+	}
 
-	quic_outq_transmit_frame(sk, QUIC_FRAME_CONNECTION_CLOSE, &level, 0,
-				 false, gfp);
+	quic_outq_transmit(sk, gfp); /* Flush the queued close frames. */
 	quic_set_state(sk, QUIC_SS_CLOSED);
 }
 
-/* Send an application-level CONNECTION_CLOSE frame, typically called by
- * close() or shutdown().
+/* Send an application-initiated close, typically from close() or shutdown().
+ *
+ * CONNECTION_CLOSE_APP is sent once the handshake is confirmed; before that
+ * it is not allowed in Initial and Handshake packets, so fall back to
+ * quic_outq_transmit_close().
  */
 void quic_outq_transmit_app_close(struct sock *sk)
 {
 	struct quic_outqueue *outq = quic_outq(sk);
+	u8 level = QUIC_CRYPTO_APP;
 	gfp_t gfp = GFP_KERNEL;
-	u8 type, level;
 
 	if (quic_is_closed(sk) || quic_is_listen(sk))
 		return;
 
-	if (quic_is_establishing(sk)) {
-		/* Handshake in progress: send in INITIAL/HANDSHAKE packets. */
-		level = quic_paths(sk)->validated ? QUIC_CRYPTO_HANDSHAKE :
-						    QUIC_CRYPTO_INITIAL;
-		type = QUIC_FRAME_CONNECTION_CLOSE;
+	if (!quic_is_confirmed(sk)) {
 		/* Keep a TLS alert (rfc9001#section-4.8). */
 		if (outq->close_errcode < QUIC_TRANSPORT_ERROR_CRYPTO ||
 		    outq->close_errcode > QUIC_TRANSPORT_ERROR_CRYPTO + 0xff)
 			outq->close_errcode = QUIC_TRANSPORT_ERROR_APPLICATION;
-		goto out;
+		quic_outq_transmit_close(sk, 0, 0);
+		return;
 	}
 
-	level = QUIC_CRYPTO_APP;
-	type = QUIC_FRAME_CONNECTION_CLOSE_APP;
 	outq->close_pending = 1;
 	quic_outq_transmit(sk, gfp); /* Flush before sending close frame. */
-
-out:
-	quic_outq_transmit_frame(sk, type, &level, 0, false, gfp);
+	quic_outq_transmit_frame(sk, QUIC_FRAME_CONNECTION_CLOSE_APP, &level, 0,
+				 false, gfp);
 }
 
 /* Processes frames in a sent packet that have been ACKed. */
@@ -757,6 +772,15 @@ static void quic_outq_path_confirm(struct sock *sk, u8 level, s64 largest,
 	}
 }
 
+/* rfc9002#appendix-A.8 PeerCompletedAddressValidation(): a server validates the
+ * peer address implicitly (always true); a client only once the peer has acked
+ * a Handshake or 1-RTT packet (tracked by paths->validated).
+ */
+static bool quic_outq_peer_validated(struct sock *sk)
+{
+	return quic_is_serv(sk) || quic_paths(sk)->validated;
+}
+
 /* rfc9002#section-a.7: OnAckReceived()
  *
  * Process ACK reception for transmitted packets: This function identifies
@@ -764,9 +788,9 @@ static void quic_outq_path_confirm(struct sock *sk, u8 level, s64 largest,
  * congestion control and RTT measurements, removes acknowledged packets from
  * tracking, and adjusts send window and pacing accordingly.
  */
-void quic_outq_transmitted_sack(struct sock *sk, u8 level, s64 largest,
-				s64 smallest, s64 ack_largest, u32 ack_delay,
-				u64 *ack_largest_time, gfp_t gfp)
+void quic_outq_transmitted_sack(struct sock *sk, u8 level,
+				struct quic_ack_range *ranges, int nr,
+				u32 ack_delay, u64 *largest_time, gfp_t gfp)
 {
 	struct quic_pnspace *space = quic_pnspace(sk, level);
 	struct quic_crypto *crypto = quic_crypto(sk, level);
@@ -775,22 +799,41 @@ void quic_outq_transmitted_sack(struct sock *sk, u8 level, s64 largest,
 	struct quic_packet_sent *sent, *prev;
 	struct list_head *head;
 	u32 acked = 0;
+	int i;
 
-	quic_outq_path_confirm(sk, level, largest, smallest, gfp);
-	pr_debug("%s: largest: %llu, smallest: %llu\n", __func__, largest,
-		 smallest);
+	/* Confirm a PLPMTUD probe per range. */
+	for (i = 0; i < nr; i++)
+		quic_outq_path_confirm(sk, level, ranges[i].largest,
+				       ranges[i].smallest, gfp);
 
-	/* Iterate backwards over sent packets to efficiently process newly
-	 * ACKed packets.
-	 */
 	head = &outq->packet_sent_list;
+
+	/* Skip the descending scan if the largest ACKed is below the smallest
+	 * outstanding packet at this level (the first same-level list entry).
+	 */
+	list_for_each_entry(sent, head, list) {
+		if (sent->level == level) {
+			if (ranges[0].largest < sent->number)
+				return;
+			break;
+		}
+		if (level && !sent->level)
+			return;
+	}
+
+	/* List and ranges are both descending; walk the list once, advancing
+	 * through the ranges instead of rescanning per range.
+	 */
+	i = 0;
 	list_for_each_entry_safe_reverse(sent, prev, head, list) {
 		if (level != sent->level)
 			continue;
-		if (sent->number > largest)
-			continue;
-		if (sent->number < smallest)
-			break;
+		while (i < nr && sent->number < ranges[i].smallest)
+			i++; /* skip ranges above this packet */
+		if (i == nr)
+			break; /* below all ranges */
+		if (sent->number > ranges[i].largest)
+			continue; /* in a gap */
 
 		outq->inflight -= sent->len;
 		space->inflight -= sent->len;
@@ -810,11 +853,12 @@ void quic_outq_transmitted_sack(struct sock *sk, u8 level, s64 largest,
 			quic_pnspace_inc_ecn_acked(space, sent->ecn);
 		}
 
-		if (sent->number == ack_largest) {
+		if (largest_time && !*largest_time)
+			*largest_time = sent->sent_time;
+
+		if (sent->number == ranges[0].largest) {
 			/* Update RTT if largest acknowledged is newly ACKed. */
 			quic_cong_rtt_update(cong, sent->sent_time, ack_delay);
-			if (ack_largest_time)
-				*ack_largest_time = sent->sent_time;
 
 			/* These two values derived from cong.pto. */
 			space->max_time_limit = cong->pto * 2;
@@ -836,13 +880,14 @@ void quic_outq_transmitted_sack(struct sock *sk, u8 level, s64 largest,
 		list_del(&sent->list);
 		kfree(sent);
 	}
+	if (!acked)
+		return;
 
 	/* Reset pto_count unless the client is unsure if the server has
 	 * validated the client's address.
 	 */
-	if (acked && quic_paths(sk)->validated)
+	if (quic_outq_peer_validated(sk))
 		outq->pto_count = 0;
-
 	quic_cong_pace_update(cong, READ_ONCE(sk->sk_max_pacing_rate));
 }
 
@@ -900,11 +945,18 @@ static void quic_outq_control_list_purge(struct sock *sk, u8 level)
 void quic_outq_space_discard(struct sock *sk, u8 level, gfp_t gfp)
 {
 	struct quic_pnspace *space = quic_pnspace(sk, level);
+	struct quic_crypto *crypto = quic_crypto(sk, level);
 	struct quic_outqueue *outq = quic_outq(sk);
+
+	/* Already discarded, e.g. on a retransmitted HANDSHAKE_DONE: do not
+	 * reset the PTO backoff again.
+	 */
+	if (crypto->discarded)
+		return;
 
 	quic_outq_psent_list_purge(sk, level, gfp);
 	quic_outq_control_list_purge(sk, level);
-	quic_crypto_discard(quic_crypto(sk, level));
+	quic_crypto_discard(crypto);
 
 	outq->pto_count = 0;
 	space->loss_time = 0;
@@ -963,16 +1015,6 @@ static u64 quic_outq_get_pto_time(struct sock *sk, u8 *level)
 	/* PTO duration scaled by (2 ^ pto_count). */
 	duration = (u64)quic_cong(sk)->pto * BIT(outq->pto_count);
 
-	if (!outq->inflight) {
-		/* If nothing is inflight, PTO is scheduled for the next
-		 * expected handshake or initial packet.
-		 */
-		*level = QUIC_CRYPTO_INITIAL;
-		if (quic_crypto(sk, QUIC_CRYPTO_HANDSHAKE)->send_ready)
-			*level = QUIC_CRYPTO_HANDSHAKE;
-		return now + duration;
-	}
-
 	/* Check Initial packet space PTO expiration time. */
 	s = quic_pnspace(sk, QUIC_CRYPTO_INITIAL);
 	if (s->inflight) {
@@ -993,6 +1035,21 @@ static u64 quic_outq_get_pto_time(struct sock *sk, u8 *level)
 
 	if (time)
 		return time;
+
+	/* rfc9002#section-6.2.2.1: until validated, a client keeps a PTO armed
+	 * to unblock the server, even with no Initial/Handshake packet in
+	 * flight (e.g.  only 0-RTT data), and only while it still has keys to
+	 * send the probe.
+	 */
+	if (!quic_is_serv(sk) && !quic_paths(sk)->validated) {
+		if (quic_crypto(sk, QUIC_CRYPTO_HANDSHAKE)->send_ready)
+			*level = QUIC_CRYPTO_HANDSHAKE;
+		else if (quic_crypto(sk, QUIC_CRYPTO_INITIAL)->send_ready)
+			*level = QUIC_CRYPTO_INITIAL;
+		else
+			return 0;
+		return now + duration;
+	}
 
 	/* rfc9002#section-6.2.1: no 1-RTT PTO before handshake confirmation. */
 	if (!quic_is_confirmed(sk))
@@ -1030,7 +1087,7 @@ void quic_outq_update_loss_timer(struct sock *sk)
 	if (time)
 		goto out;
 
-	if ((!outq->inflight && paths->validated) || paths->blocked)
+	if ((!outq->inflight && quic_outq_peer_validated(sk)) || paths->blocked)
 		return quic_timer_stop(sk, QUIC_TIMER_LOSS);
 
 	time = quic_outq_get_pto_time(sk, &level);
@@ -1072,9 +1129,9 @@ static void quic_outq_retransmit_frame(struct sock *sk,
 				       struct quic_frame *frame)
 {
 	struct quic_outqueue *outq = quic_outq(sk);
+	u8 f_prio, p_prio, prio;
 	struct quic_frame *pos;
 	struct list_head *head;
-	u8 f_prio, p_prio;
 
 	head = &outq->control_list;
 	if (quic_frame_stream(frame->type)) {
@@ -1083,13 +1140,16 @@ static void quic_outq_retransmit_frame(struct sock *sk,
 		outq->stream_list_len += frame->len;
 	}
 
-	/* Insert frame in priority order:
+	/* Insert frame in priority order, matching quic_outq_ctrl_tail():
 	 *
 	 *   Initial (level == 1) > Handshake (level == 2) > Application
-	 *   (level == 0); At same level: first packet number used less > first
-	 *   packet number used greater > first packet number used negative.
+	 *   (level == 0); at same level: lower packet number first, then
+	 *   not-yet-sent (number < 0) last.  A retransmitted frame is always
+	 *   ack-eliciting, so keep it behind any higher-priority (Ping,
+	 *   Non-ack-eliciting) frame already queued.
 	 */
 	f_prio = quic_level_prio(frame->level);
+	prio = quic_frame_prio(frame->type);
 	list_for_each_entry(pos, head, list) {
 		p_prio = quic_level_prio(pos->level);
 
@@ -1099,6 +1159,8 @@ static void quic_outq_retransmit_frame(struct sock *sk,
 			head = &pos->list;
 			break;
 		}
+		if (prio > quic_frame_prio(pos->type))
+			continue;
 		if (pos->number < 0 || frame->number < pos->number) {
 			head = &pos->list;
 			break;
@@ -1291,6 +1353,7 @@ void quic_outq_retransmit_list(struct sock *sk, struct list_head *head)
  */
 void quic_outq_transmit_pto(struct sock *sk)
 {
+	struct quic_path_group *paths = quic_paths(sk);
 	struct quic_outqueue *outq = quic_outq(sk);
 	struct quic_probeinfo info = {};
 	gfp_t gfp = GFP_ATOMIC;
@@ -1314,9 +1377,10 @@ void quic_outq_transmit_pto(struct sock *sk)
 	 * waiting for the socket lock or deferred to release_sock().  Stop
 	 * the timer as quic_outq_update_loss_timer() does.  Otherwise, with
 	 * nothing in flight, quic_outq_get_pto_time() picks the Handshake
-	 * level, whose keys the peer has discarded.
+	 * level, whose keys the peer has discarded. Also stop while blocked,
+	 * so a PTO does not grow pto_count in vain.
 	 */
-	if (!outq->inflight && quic_paths(sk)->validated)
+	if ((!outq->inflight && quic_outq_peer_validated(sk)) || paths->blocked)
 		return quic_timer_stop(sk, QUIC_TIMER_LOSS);
 
 	/* No loss detected, get PTO time and associated packet number space. */
@@ -1419,7 +1483,7 @@ void quic_outq_update_path(struct sock *sk)
 }
 
 /* Find a queued control frame of the given type and path, or NULL. */
-struct quic_frame *quic_outq_control_find(struct sock *sk, u8 type, u8 path)
+struct quic_frame *quic_outq_control_find(struct sock *sk, u16 type, u8 path)
 {
 	struct quic_frame *pos;
 
@@ -1434,7 +1498,7 @@ struct quic_frame *quic_outq_control_find(struct sock *sk, u8 type, u8 path)
  * This function creates a new quic_frame with the given type and data, sets
  * the path for the frame, and appends it to the control frame queue.
  */
-int quic_outq_transmit_frame(struct sock *sk, u8 type, void *data, u8 path,
+int quic_outq_transmit_frame(struct sock *sk, u16 type, void *data, u8 path,
 			     bool cork, gfp_t gfp)
 {
 	struct quic_frame *frame;
@@ -1470,10 +1534,9 @@ int quic_outq_transmit_reset_stream(struct sock *sk, struct quic_stream *stream,
 	return 0;
 }
 
-/* Send NEW_CONNECTION_ID frames.
- *
- * This function sends multiple NEW_CONNECTION_ID frames for any connection IDs
- * with sequence numbers between (last known + 1) and (max_count + prior - 1).
+/* Send NEW_CONNECTION_ID frames for sequence numbers (last known + 1) ..
+ * (max_count + prior + dead - 1); dead (count - use_count) covers retired CIDs
+ * still on the list, so an out-of-order retirement still issues replacements.
  */
 int quic_outq_transmit_new_conn_id(struct sock *sk, u64 prior, u8 path,
 				   bool cork, gfp_t gfp)
@@ -1482,8 +1545,7 @@ int quic_outq_transmit_new_conn_id(struct sock *sk, u64 prior, u8 path,
 	u64 max, seqno;
 	int err;
 
-	/* Compute the maximum sequence number to send. */
-	max = id_set->max_count + prior;
+	max = id_set->max_count + prior + id_set->count - id_set->use_count;
 	for (seqno = quic_conn_id_last_number(id_set) + 1; seqno < max;
 	     seqno++) {
 		err = quic_outq_transmit_frame(sk, QUIC_FRAME_NEW_CONNECTION_ID,
@@ -1544,11 +1606,11 @@ void quic_outq_set_param(struct sock *sk, struct quic_transport_param *p)
 	outq->max_bytes = outq->max_data;
 	cong->max_ack_delay = outq->max_ack_delay;
 
-	/* max_datagram_frame_size or max_udp_payload_size changed; reset
-	 * socket route so quic_packet_route() recalculates MSS.
+	/* max_datagram_frame_size or max_udp_payload_size changed; reset the
+	 * route so quic_packet_config() recalculates the MSS.
 	 */
 	__sk_dst_reset(sk);
-	quic_packet_route(sk);
+	quic_packet_config(sk, QUIC_CRYPTO_APP, 0);
 }
 
 /* Populate transport parameters from outqueue. */
@@ -1599,16 +1661,17 @@ void quic_outq_list_purge(struct sock *sk, struct list_head *head,
 			if (frame->stream != stream)
 				continue;
 			/* Purge the frames only after the corresponding stream
-			 * side closes.
+			 * side closes. An unacked RESET_STREAM must survive
+			 * until its own ack, so a peer reset cannot drop it.
 			 */
 			if (quic_frame_recv_ctrl(frame->type)) {
 				if (stream->recv.state <
 				    QUIC_STREAM_RECV_STATE_RECVD)
 					continue;
-			} else {
-				if (stream->send.state <
-				    QUIC_STREAM_SEND_STATE_RECVD)
-					continue;
+			} else if (stream->send.state <
+				   QUIC_STREAM_SEND_STATE_RECVD ||
+				   frame->type == QUIC_FRAME_RESET_STREAM) {
+				continue;
 			}
 		}
 

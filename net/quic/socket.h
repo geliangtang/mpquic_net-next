@@ -217,7 +217,7 @@ static inline bool quic_is_established(struct sock *sk)
 static inline bool quic_is_confirmed(struct sock *sk)
 {
 	return quic_is_established(sk) &&
-	       !quic_crypto(sk, QUIC_CRYPTO_HANDSHAKE)->send_ready;
+	       quic_crypto(sk, QUIC_CRYPTO_HANDSHAKE)->discarded;
 }
 
 static inline bool quic_is_listen(struct sock *sk)
@@ -269,3 +269,4 @@ int quic_request_sock_backlog_tail(struct sock *sk,
 				   struct sk_buff *skb);
 void quic_request_sock_enqueue(struct sock *sk, struct quic_request_sock *req);
 struct quic_request_sock *quic_request_sock_lookup(struct sock *sk);
+bool quic_sk_rmem_schedule(struct sock *sk, int size);

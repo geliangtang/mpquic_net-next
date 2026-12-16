@@ -64,7 +64,7 @@ struct quic_skb_cb {
 	u8 level; /* Encryption level: Initial, Handshake, App, or Early */
 
 	u16 errcode;     /* Error code on packet processing failure */
-	u8 errframe;     /* Frame type causing packet processing failure */
+	u16 errframe;    /* Frame type causing packet processing failure */
 
 	u8 key_update:1; /* Key update triggered by this packet */
 	u8 key_phase:1;  /* Key phase used (0 or 1) */
@@ -172,7 +172,7 @@ static inline int quic_data_cmp(struct quic_data *d1, struct quic_data *d2)
 
 static inline void quic_data_free(struct quic_data *d)
 {
-	kfree(d->data);
+	kfree_sensitive(d->data);
 	d->data = NULL;
 	d->len = 0;
 }

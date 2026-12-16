@@ -10,7 +10,7 @@
 
 #define QUIC_TOKEN_MAX_LEN		254
 
-#define QUIC_TICKET_MIN_LEN		64
+#define QUIC_TICKET_MIN_LEN		18
 #define QUIC_TICKET_MAX_LEN		4096
 
 #define QUIC_FRAME_BUF_SMALL		20
@@ -88,9 +88,9 @@ struct quic_probeinfo {
 /* Operations for creating, processing, and acknowledging QUIC frames */
 struct quic_frame_ops {
 	struct quic_frame *(*frame_create)(struct sock *sk, void *data,
-					   u8 type, gfp_t gfp);
+					   u16 type, gfp_t gfp);
 	int (*frame_process)(struct sock *sk, struct quic_frame *frame,
-			     u8 type, gfp_t gfp);
+			     u16 type, gfp_t gfp);
 	void (*frame_ack)(struct sock *sk, struct quic_frame *frame,
 			  gfp_t gfp);
 	u8 frame_attr;
@@ -105,7 +105,7 @@ struct quic_frame_frag {
 
 struct quic_frame {
 	union {
-		struct quic_frame_frag *flist; /* TX: list of data fragments */
+		struct quic_frame_frag *flist; /* TX: frag list, circular */
 		struct sk_buff *skb;           /* RX: skb with raw frame data */
 	};
 	struct quic_stream *stream; /* Stream related to this frame */
@@ -123,60 +123,60 @@ struct quic_frame {
 		u16 errcode;     /* RX: error code set in frame processing */
 		u16 padding;     /* TX: padding bytes to append after frame */
 	};
-	u8  level;   /* Packet number space: Initial, Handshake, or App */
-	u8  type;    /* Frame type identifier */
 	u16 bytes;   /* Number of user data bytes */
 	u16 dlen;    /* Length of the data buffer */
 	u16 len;     /* Total frame length including appended fragments */
+	u16 type;    /* Frame type identifier */
+	u8  level;   /* Encryption level (may be EARLY) or PN space */
 
 	u8  ack_eliciting:1; /* Frame requires acknowledgment */
 	u8  transmitted:1;   /* Frame is in the transmitted queue */
 	u8  stream_fin:1;    /* Frame includes FIN flag for stream */
 	u8  nodelay:1;       /* Frame bypasses Nagle's algorithm for sending */
-	u8  dgram:1;         /* Frame represents a datagram message (RX only) */
+	u8  dgram:1;         /* Frame represents a datagram message */
 	u8  event:1;         /* Frame represents an event (RX only) */
 	u8  path:1;          /* Path index used to send this frame */
 	u8  last:1;          /* No frame can be appended after this one */
 };
 
-static inline bool quic_frame_dgram(u8 type)
+static inline bool quic_frame_dgram(u16 type)
 {
 	return type == QUIC_FRAME_DATAGRAM || type == QUIC_FRAME_DATAGRAM_LEN;
 }
 
-static inline bool quic_frame_stream(u8 type)
+static inline bool quic_frame_stream(u16 type)
 {
 	return type >= QUIC_FRAME_STREAM && type < QUIC_FRAME_MAX_DATA;
 }
 
-static inline bool quic_frame_sack(u8 type)
+static inline bool quic_frame_sack(u16 type)
 {
 	return type == QUIC_FRAME_ACK || type == QUIC_FRAME_ACK_ECN;
 }
 
-static inline bool quic_frame_ping(u8 type)
+static inline bool quic_frame_ping(u16 type)
 {
 	return type == QUIC_FRAME_PING;
 }
 
-static inline bool quic_frame_crypto(u8 type)
+static inline bool quic_frame_crypto(u16 type)
 {
 	return type == QUIC_FRAME_CRYPTO;
 }
 
-static inline bool quic_frame_close(u8 type)
+static inline bool quic_frame_close(u16 type)
 {
 	return type == QUIC_FRAME_CONNECTION_CLOSE ||
 	       type == QUIC_FRAME_CONNECTION_CLOSE_APP;
 }
 
-static inline bool quic_frame_path_validating(u8 type)
+static inline bool quic_frame_path_validating(u16 type)
 {
 	return type == QUIC_FRAME_PATH_CHALLENGE ||
 	       type == QUIC_FRAME_PATH_RESPONSE;
 }
 
-static inline bool quic_frame_recv_ctrl(u8 type)
+static inline bool quic_frame_recv_ctrl(u16 type)
 {
 	return type == QUIC_FRAME_STOP_SENDING ||
 	       type == QUIC_FRAME_MAX_STREAM_DATA;
@@ -187,26 +187,9 @@ static inline bool quic_frame_recv_ctrl(u8 type)
  */
 static inline int quic_frame_size(struct quic_frame *frame)
 {
-	if (!frame->bytes && !frame->stream_fin)
+	if (!frame->bytes && !frame->stream_fin && !frame->dgram)
 		return 0;
 	return frame->bytes + sizeof(*frame);
-}
-
-/* Drop an already-received prefix from an RX frame: advance into shared skb
- * data, or shift a copied kmalloc() buffer so data stays at the base for
- * kfree(). Caller must guarantee overlap <= frame->len.
- */
-static inline void quic_frame_rx_trim(struct quic_frame *frame, u16 overlap)
-{
-	if (frame->skb)
-		frame->data += overlap;
-	else
-		memmove(frame->data, frame->data + overlap,
-			frame->len - overlap);
-
-	frame->len -= overlap;
-	frame->bytes -= overlap;
-	frame->offset += overlap;
 }
 
 int quic_frame_build_transport_params_ext(struct sock *sk,
@@ -217,15 +200,16 @@ int quic_frame_parse_transport_params_ext(struct sock *sk,
 					  u8 *data, u32 len);
 int quic_frame_stream_append(struct sock *sk, struct quic_frame *frame,
 			     struct quic_msginfo *info, bool pack);
+void quic_frame_rx_trim(struct quic_frame *frame, u16 overlap, gfp_t gfp);
 
 struct quic_frame *quic_frame_alloc(u16 size, u8 *data, gfp_t gfp);
 struct quic_frame *quic_frame_get(struct quic_frame *frame);
 void quic_frame_put(struct quic_frame *frame);
 
-struct quic_frame *quic_frame_create(struct sock *sk, u8 type, void *data,
+struct quic_frame *quic_frame_create(struct sock *sk, u16 type, void *data,
 				     gfp_t gfp);
 int quic_frame_process(struct sock *sk, struct quic_frame *frame, gfp_t gfp);
 void quic_frame_ack(struct sock *sk, struct quic_frame *frame, gfp_t gfp);
 
-bool quic_frame_retransmittable(u8 type);
-bool quic_frame_ack_eliciting(u8 type);
+bool quic_frame_retransmittable(u16 type);
+bool quic_frame_ack_eliciting(u16 type);

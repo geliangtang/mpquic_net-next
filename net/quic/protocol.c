@@ -13,8 +13,11 @@
 #include <net/inet_common.h>
 #include <linux/proc_fs.h>
 #include <net/protocol.h>
-#include <net/rps.h>
 #include <net/tls.h>
+
+#ifndef LINUX_KERNEL_NO_490a79faf95e
+#include <net/rps.h>
+#endif
 
 #include "socket.h"
 
@@ -31,8 +34,13 @@ long sysctl_quic_mem[3];
 int sysctl_quic_rmem[3];
 int sysctl_quic_wmem[3];
 
+#ifndef LINUX_KERNEL_NO_449f68f8fffa
 static int quic_inet_connect(struct socket *sock, struct sockaddr_unsized *addr,
 			     int addr_len, int flags)
+#else
+static int quic_inet_connect(struct socket *sock, struct sockaddr *addr,
+			     int addr_len, int flags)
+#endif
 {
 	struct sock *sk = sock->sk;
 
@@ -121,6 +129,11 @@ out:
 	return err;
 free:
 	sk->sk_prot->unhash(sk);
+	/* Drain RCU readers (e.g. quic_listen_sock_lookup()) before the ALPN
+	 * can be freed by a later setsockopt(QUIC_SOCKOPT_ALPN).
+	 */
+	if (quic_is_listen(sk))
+		synchronize_rcu();
 	quic_set_state(sk, QUIC_SS_CLOSED);
 	sk->sk_max_ack_backlog = 0;
 	paths->validated = 0;
@@ -180,6 +193,7 @@ static __poll_t quic_inet_poll(struct file *file, struct socket *sock,
 		mask |= EPOLLOUT | EPOLLWRNORM;
 	} else {
 		sk_set_bit(SOCKWQ_ASYNC_NOSPACE, sk);
+		set_bit(SOCK_NOSPACE, &sk->sk_socket->flags);
 		/* Race breaker the same way as tcp_poll(). */
 		smp_mb__after_atomic();
 		/* Do writeable check again after the bit is set to avoid a
@@ -199,70 +213,96 @@ struct quic_net *quic_net(struct net *net)
 #if IS_ENABLED(CONFIG_PROC_FS)
 struct quic_iter_state {
 	struct seq_net_private p;
+	loff_t last_pos;
 	u32 bucket;
+	u32 offset;
 };
 
-static struct sock *quic_get_bucket_sock(struct seq_file *seq, bool listen)
+/* Return the socket at (st->bucket, st->offset), referenced.  Indexing by
+ * position rather than following ->next keeps this lockless walk from looping
+ * or jumping tables under a rehash; it may skip or repeat a socket, which is
+ * fine for a debugging dump.
+ */
+static struct sock *quic_get_sock(struct seq_file *seq, bool listen)
 {
 	struct quic_iter_state *st = seq->private;
 	struct net *net = seq_file_net(seq);
 	struct hlist_nulls_node *node;
 	struct quic_shash_head *head;
 	struct sock *sk;
-	u32 size;
+	u32 size, i;
 
 	size = listen ? quic_listen_sock_hash_size() : quic_sock_hash_size();
-	for (; st->bucket < size; st->bucket++) {
+	for (; st->bucket < size; st->bucket++, st->offset = 0) {
 		head = listen ? quic_listen_sock_head(st->bucket) :
 				quic_sock_head(st->bucket);
+		i = 0;
 		sk_nulls_for_each_rcu(sk, node, &head->head) {
-			if (net == sock_net(sk) &&
-			    likely(refcount_inc_not_zero(&sk->sk_refcnt)))
+			if (net != sock_net(sk))
+				continue;
+			if (i++ < st->offset)
+				continue;
+			if (refcount_inc_not_zero(&sk->sk_refcnt)) {
+				st->offset = i - 1;
 				return sk;
+			}
 		}
 	}
 	return NULL;
 }
 
-static struct sock *quic_get_first_sock(struct seq_file *seq, bool listen)
+static void *quic_seq_start(struct seq_file *seq, loff_t *pos, bool listen)
 {
 	struct quic_iter_state *st = seq->private;
+	loff_t n = *pos;
+	struct sock *sk;
+
+	rcu_read_lock();
+
+	if (!n)
+		return SEQ_START_TOKEN;
+
+	/* Resuming right where we stopped: continue from (bucket, offset)
+	 * instead of re-counting from the start, which would be O(n^2).
+	 */
+	if (n == st->last_pos)
+		return quic_get_sock(seq, listen);
 
 	st->bucket = 0;
-	return quic_get_bucket_sock(seq, listen);
+	st->offset = 0;
+	sk = quic_get_sock(seq, listen);
+	while (sk && --n) {
+		sock_put(sk);
+		st->offset++;
+		sk = quic_get_sock(seq, listen);
+	}
+	st->last_pos = *pos;
+	return sk;
 }
 
-static struct sock *quic_get_next_sock(struct seq_file *seq, struct sock *sk,
-				       bool listen)
+static void *quic_seq_next(struct seq_file *seq, void *v, loff_t *pos,
+			   bool listen)
 {
 	struct quic_iter_state *st = seq->private;
-	struct net *net = seq_file_net(seq);
-	struct hlist_nulls_node *node;
-	struct sock *nsk;
 
-	node = rcu_dereference_raw(sk->sk_nulls_node.next);
-	sock_put(sk);
-
-	while (!is_a_nulls(node)) {
-		nsk = hlist_nulls_entry(node, struct sock, sk_nulls_node);
-		if (net == sock_net(nsk) &&
-		    likely(refcount_inc_not_zero(&nsk->sk_refcnt)))
-			return nsk;
-		node = rcu_dereference_raw(node->next);
+	++*pos;
+	if (v == SEQ_START_TOKEN) {
+		st->bucket = 0;
+		st->offset = 0;
+	} else {
+		sock_put((struct sock *)v);
+		st->offset++;
 	}
-
-	st->bucket++;
-	return quic_get_bucket_sock(seq, listen);
+	st->last_pos = *pos;
+	return quic_get_sock(seq, listen);
 }
 
-static struct sock *quic_get_idx_sock(struct seq_file *seq, loff_t pos,
-				      bool listen)
+static void quic_seq_stop(struct seq_file *seq, void *v)
 {
-	struct sock *sk = quic_get_first_sock(seq, listen);
+	if (v && v != SEQ_START_TOKEN)
+		sock_put((struct sock *)v);
 
-	while (sk && pos--)
-		sk = quic_get_next_sock(seq, sk, listen);
-	return sk;
+	rcu_read_unlock();
 }
 
 static int quic_conns_seq_show(struct seq_file *seq, void *v)
@@ -291,44 +331,29 @@ static int quic_conns_seq_show(struct seq_file *seq, void *v)
 
 	outq = quic_outq(sk);
 	seq_printf(seq, "%u\t%u\t%u\t%u\t%u\t%u\t%u\t", outq->window,
-		   quic_packet_mss(quic_packet(sk)), outq->inflight,
+		   quic_packet(sk)->mss, outq->inflight,
 		   READ_ONCE(sk->sk_wmem_queued), sk_rmem_alloc_get(sk),
 		   READ_ONCE(sk->sk_sndbuf), READ_ONCE(sk->sk_rcvbuf));
 
 	uid = from_kuid_munged(seq_user_ns(seq), sock_net_uid(net, sk));
-	seq_printf(seq, "%u\t%llu\n", uid, sock_i_ino(sk));
+	seq_printf(seq, "%u\t%llu\n", uid, (u64)sock_i_ino(sk));
 
 	return 0;
 }
 
 static void *quic_conns_seq_start(struct seq_file *seq, loff_t *pos)
 {
-	rcu_read_lock();
-
-	if (!*pos)
-		return SEQ_START_TOKEN;
-
-	return quic_get_idx_sock(seq, *pos - 1, false);
+	return quic_seq_start(seq, pos, false);
 }
 
 static void *quic_conns_seq_next(struct seq_file *seq, void *v, loff_t *pos)
 {
-	struct sock *sk;
-
-	++*pos;
-	if (v == SEQ_START_TOKEN)
-		sk = quic_get_first_sock(seq, false);
-	else
-		sk = quic_get_next_sock(seq, v, false);
-	return sk;
+	return quic_seq_next(seq, v, pos, false);
 }
 
 static void quic_conns_seq_stop(struct seq_file *seq, void *v)
 {
-	if (v && v != SEQ_START_TOKEN)
-		sock_put((struct sock *)v);
-
-	rcu_read_unlock();
+	quic_seq_stop(seq, v);
 }
 
 static int quic_eps_seq_show(struct seq_file *seq, void *v)
@@ -352,39 +377,24 @@ static int quic_eps_seq_show(struct seq_file *seq, void *v)
 	quic_seq_dump_addr(seq, quic_path_uaddr(paths, 0));
 
 	uid = from_kuid_munged(seq_user_ns(seq), sock_net_uid(net, sk));
-	seq_printf(seq, "%u\t%llu\n", uid, sock_i_ino(sk));
+	seq_printf(seq, "%u\t%llu\n", uid, (u64)sock_i_ino(sk));
 
 	return 0;
 }
 
 static void *quic_eps_seq_start(struct seq_file *seq, loff_t *pos)
 {
-	rcu_read_lock();
-
-	if (!*pos)
-		return SEQ_START_TOKEN;
-
-	return quic_get_idx_sock(seq, *pos - 1, true);
+	return quic_seq_start(seq, pos, true);
 }
 
 static void *quic_eps_seq_next(struct seq_file *seq, void *v, loff_t *pos)
 {
-	struct sock *sk;
-
-	++*pos;
-	if (v == SEQ_START_TOKEN)
-		sk = quic_get_first_sock(seq, true);
-	else
-		sk = quic_get_next_sock(seq, v, true);
-	return sk;
+	return quic_seq_next(seq, v, pos, true);
 }
 
 static void quic_eps_seq_stop(struct seq_file *seq, void *v)
 {
-	if (v && v != SEQ_START_TOKEN)
-		sock_put((struct sock *)v);
-
-	rcu_read_unlock();
+	quic_seq_stop(seq, v);
 }
 
 static const struct snmp_mib quic_snmp_list[] = {
@@ -407,10 +417,23 @@ static const struct snmp_mib quic_snmp_list[] = {
 	SNMP_MIB_ITEM("QuicFrmRetrans", QUIC_MIB_FRM_RETRANS),
 	SNMP_MIB_ITEM("QuicFrmOutCloses", QUIC_MIB_FRM_OUTCLOSES),
 	SNMP_MIB_ITEM("QuicFrmInCloses", QUIC_MIB_FRM_INCLOSES),
+#ifndef snmp_get_cpu_field_batch_cnt
+	SNMP_MIB_SENTINEL
+#endif
 };
 
 static int quic_snmp_seq_show(struct seq_file *seq, void *v)
 {
+#ifndef snmp_get_cpu_field_batch_cnt
+	unsigned long buff[QUIC_MIB_MAX];
+	struct net *net = seq->private;
+	u32 idx;
+
+	memset(buff, 0, sizeof(unsigned long) * QUIC_MIB_MAX);
+
+	snmp_get_cpu_field_batch(buff, quic_snmp_list, quic_net(net)->stat);
+	for (idx = 0; quic_snmp_list[idx].name; idx++)
+#else
 	unsigned long buff[ARRAY_SIZE(quic_snmp_list)];
 	const int cnt = ARRAY_SIZE(quic_snmp_list);
 	struct net *net = seq->private;
@@ -421,6 +444,7 @@ static int quic_snmp_seq_show(struct seq_file *seq, void *v)
 	snmp_get_cpu_field_batch_cnt(buff, quic_snmp_list, cnt,
 				     quic_net(net)->stat);
 	for (idx = 0; idx < cnt; idx++)
+#endif
 		seq_printf(seq, "%-32s\t%lu\n", quic_snmp_list[idx].name,
 			   buff[idx]);
 
@@ -634,7 +658,7 @@ static struct pernet_operations quic_net_ops = {
 #if IS_ENABLED(CONFIG_SYSCTL)
 static struct ctl_table_header *quic_sysctl_header;
 
-static const struct ctl_table quic_table[] = {
+static struct ctl_table quic_table[] = {
 	{
 		.procname	= "quic_mem",
 		.data		= &sysctl_quic_mem,
@@ -658,6 +682,9 @@ static const struct ctl_table quic_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ONE,
 	},
+#ifndef register_sysctl
+	{ /* sentinel */ }
+#endif
 };
 
 static void quic_sysctl_register(void)
@@ -704,7 +731,7 @@ static __init int quic_init(void)
 
 	quic_frame_cachep =
 		kmem_cache_create("quic_frame", sizeof(struct quic_frame),
-				  0, SLAB_HWCACHE_ALIGN | SLAB_ACCOUNT, NULL);
+				  0, SLAB_HWCACHE_ALIGN, NULL);
 	if (!quic_frame_cachep)
 		goto err;
 

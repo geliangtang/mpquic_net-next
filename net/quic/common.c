@@ -10,10 +10,15 @@
  *    Xin Long <lucien.xin@gmail.com>
  */
 
-#include <linux/unaligned.h>
 #include <net/netns/hash.h>
 #include <linux/vmalloc.h>
 #include <linux/jhash.h>
+
+#ifndef LINUX_KERNEL_NO_5f60d5f6bbc1
+#include <linux/unaligned.h>
+#else
+#include <asm/unaligned.h>
+#endif
 
 #include "common.h"
 
@@ -403,7 +408,7 @@ int quic_data_dup(struct quic_data *to, u8 *data, u32 len, gfp_t gfp)
 	if (!data)
 		return -ENOMEM;
 
-	kfree(to->data);
+	kfree_sensitive(to->data);
 	to->data = data;
 	to->len = len;
 	return 0;
@@ -425,7 +430,7 @@ int quic_data_append(struct quic_data *to, u8 *data, u32 len, gfp_t gfp)
 	p = quic_put_data(p, to->data, to->len);
 	p = quic_put_data(p, data, len);
 
-	kfree(to->data);
+	kfree_sensitive(to->data);
 	to->len = to->len + len;
 	to->data = p - to->len;
 	return 0;

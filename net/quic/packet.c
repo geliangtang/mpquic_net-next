@@ -10,7 +10,7 @@
  *    Xin Long <lucien.xin@gmail.com>
  */
 
-#include <crypto/utils.h>
+#include <crypto/algapi.h>
 
 #include "socket.h"
 
@@ -134,8 +134,13 @@ static int quic_packet_version_change(struct sock *sk,
 	struct quic_crypto *crypto = quic_crypto(sk, QUIC_CRYPTO_INITIAL);
 	int err;
 
-	/* Cannot re-install key while async crypto is in progress. */
-	if (unlikely(atomic_read(&crypto->async_pending[0])))
+	/* Cannot re-install keys while async crypto is in progress or while
+	 * packets crypted under the current keys are parked on the deferred
+	 * queues awaiting release_sock().
+	 */
+	if (unlikely(atomic_read(&crypto->async_pending[0]) ||
+		     test_bit(QUIC_TXQ_DEFERRED, &sk->sk_tsq_flags) ||
+		     test_bit(QUIC_RXQ_DEFERRED, &sk->sk_tsq_flags)))
 		return -EBUSY;
 
 	if (!crypto->recv_ready)
@@ -216,19 +221,17 @@ int quic_packet_select_version(struct sock *sk, u32 *versions, u8 count)
 		else if (ch_found)
 			best = chosen;
 	} else {
-		/* If a client receives Version Information where the server's
-		 * Chosen Version was not sent by the client as part of its
-		 * Available Versions, the client MUST close the connection with
-		 * a version negotiation error.
-		 */
-		if (!quic_packet_version_compatible(original, chosen))
-			return err;
 		if (quic_paths(sk)->version) {
-			/* The set includes the Negotiated Version, which is
-			 * 'chosen' (checked above).
+			/* After incompatible VN client already chose a version;
+			 * only guard against a downgrade (rfc9368#section-4).
 			 */
 			if (best > chosen)
 				return err;
+		} else if (!quic_packet_version_compatible(original, chosen)) {
+			/* Compatible negotiation: chosen must be compatible
+			 * with the original version (rfc9368#section-4).
+			 */
+			return err;
 		}
 		/* Client prefers chosen version over preferred. */
 		if (ch_found)
@@ -269,7 +272,7 @@ void quic_packet_rcv_err_pmtu(struct sock *sk)
 	if (quic_is_closed(sk))
 		return;
 
-	info = clamp(paths->mtu_info, QUIC_PATH_MIN_PMTU, QUIC_PATH_MAX_PMTU);
+	info = min_t(u32, paths->mtu_info, QUIC_PATH_MAX_PMTU);
 	/* If PLPMTUD is not enabled, update MSS using route and ICMP info. */
 	if (!paths->plpmtud_interval) {
 		/* Ensure we have a dst cached for update_pmtu().
@@ -320,7 +323,13 @@ static int quic_packet_rcv_err(struct sock *sk, struct sk_buff *skb)
 	if (!sk)
 		return -ENOENT;
 
-	if (quic_get_mtu_info(skb, &info) || !quic_sk_accept_pmtu(sk, skb)) {
+	/* rfc9000#section-14.2.1:
+	 *
+	 * An endpoint MUST ignore an ICMP message that claims the PMTU has
+	 * decreased below QUIC's smallest allowed maximum datagram size.
+	 */
+	if (quic_get_mtu_info(skb, &info) || !quic_sk_accept_pmtu(sk, skb) ||
+	    info < quic_encap_len(&daddr) + QUIC_MIN_UDP_PAYLOAD) {
 		sock_put(sk);
 		return 0;
 	}
@@ -359,7 +368,7 @@ static int quic_packet_deferred_schedule(struct sk_buff *skb)
 		return 0;
 
 	if (sk_rmem_alloc_get(sk) + len > sk->sk_rcvbuf ||
-	    !__sk_rmem_schedule(sk, len, false)) {
+	    !quic_sk_rmem_schedule(sk, len)) {
 		QUIC_INC_STATS(sock_net(sk), QUIC_MIB_PKT_RCVDROP);
 		kfree_skb(skb);
 		return -ENOBUFS;
@@ -644,6 +653,9 @@ int quic_packet_rcv(struct sock *sk, struct sk_buff *skb, bool icmp)
 		err = PTR_ERR(sk);
 		goto err;
 	}
+
+	if (!quic_is_listen(sk))
+		sk_incoming_cpu_update(sk);
 
 	bh_lock_sock(sk);
 	if (sock_owned_by_user(sk)) {
@@ -976,6 +988,7 @@ static int quic_packet_listen_process(struct sock *sk, struct sk_buff *skb,
 	struct quic_data alpns = {};
 	struct quic_crypto *crypto;
 	struct quic_data token;
+	union quic_addr saddr;
 	u64 length;
 	int err;
 
@@ -1145,12 +1158,13 @@ static int quic_packet_listen_process(struct sock *sk, struct sk_buff *skb,
 
 		/* Distinguish token source: Retry packet or NEW_TOKEN frame. */
 		retry = *(u8 *)token.data == QUIC_TOKEN_FLAG_RETRY;
-
+		saddr = packet->saddr;
+		if (!retry)
+			quic_get_bare_addr(&saddr, &packet->saddr);
 		/* Verify Token. */
 		crypto = quic_crypto(sk, QUIC_CRYPTO_INITIAL);
-		err = quic_crypto_verify_token(crypto, &packet->saddr,
-					       sizeof(packet->saddr), &odcid,
-					       token.data, token.len,
+		err = quic_crypto_verify_token(crypto, &saddr, sizeof(saddr),
+					       &odcid, token.data, token.len,
 					       quic_cong(sk)->initial_srtt);
 		if (err) {
 			if (!retry) {
@@ -1286,15 +1300,14 @@ static int quic_packet_retry_process(struct sock *sk, struct sk_buff *skb)
 	 * Initial or Retry packet from the server, it MUST discard any
 	 * subsequent Retry packets that it receives.
 	 */
-	if (paths->ampl_rcvlen || paths->retry) {
+	if (paths->serv_scid || paths->retry) {
 		err = -EINVAL;
 		goto err;
 	}
 
 	hlen = QUIC_LONG_HLEN(&packet->dcid, &packet->scid);
 	len = skb->len - hlen;
-	if (len < QUIC_TAG_LEN ||
-	    len - QUIC_TAG_LEN > QUIC_TOKEN_MAX_LEN) {
+	if (len <= QUIC_TAG_LEN || len - QUIC_TAG_LEN > QUIC_TOKEN_MAX_LEN) {
 		err = -EINVAL;
 		goto err;
 	}
@@ -1313,12 +1326,12 @@ static int quic_packet_retry_process(struct sock *sk, struct sk_buff *skb)
 		err = -EINVAL;
 		goto err;
 	}
-	/* Save the Retry token into quic_token(). */
-	err = quic_data_dup(quic_token(sk), p, len - QUIC_TAG_LEN, gfp);
-	if (err)
-		goto err;
 	/* Update crypto keys with new DCID (like version negotiation). */
 	err = quic_packet_version_change(sk, &packet->scid, version);
+	if (err)
+		goto err;
+	/* Save the Retry token into quic_token(). */
+	err = quic_data_dup(quic_token(sk), p, len - QUIC_TAG_LEN, gfp);
 	if (err)
 		goto err;
 	/* rfc9000#section-17.2.5.2:
@@ -1335,9 +1348,18 @@ static int quic_packet_retry_process(struct sock *sk, struct sk_buff *skb)
 	 * retry_source_connection_id transport parameter.
 	 *
 	 * (Save conn ID for authenticating this transport parameter later).
+	 *
+	 * Update retry and retry_dcid under path_seq so the lockless reader in
+	 * quic_sock_lookup() cannot observe retry set with a stale retry_dcid.
 	 */
+	local_bh_disable();
+	preempt_disable_nested();
+	write_seqcount_begin(&paths->path_seq);
 	paths->retry = 1;
 	paths->retry_dcid = *active;
+	write_seqcount_end(&paths->path_seq);
+	preempt_enable_nested();
+	local_bh_enable();
 	/* rfc9000#section-17.2.5.2:
 	 *
 	 * The client responds to a Retry packet with an Initial packet that
@@ -1372,7 +1394,7 @@ static int quic_packet_version_process(struct sock *sk, struct sk_buff *skb)
 	 * received and successfully processed any other packet, including an
 	 * earlier Version Negotiation packet.
 	 */
-	if (paths->ampl_rcvlen || paths->retry || paths->version) {
+	if (paths->serv_scid || paths->retry || paths->version) {
 		err = -EINVAL;
 		goto err;
 	}
@@ -1388,7 +1410,8 @@ static int quic_packet_version_process(struct sock *sk, struct sk_buff *skb)
 	}
 	hlen = QUIC_LONG_HLEN(&packet->dcid, &packet->scid);
 	len = skb->len - hlen;
-	if (len < QUIC_VERSION_LEN) {
+	/* rfc8999#section-6: ignore an empty or truncated version list. */
+	if (len < QUIC_VERSION_LEN || len % QUIC_VERSION_LEN) {
 		err = -EINVAL;
 		goto err;
 	}
@@ -1511,7 +1534,7 @@ static int quic_packet_process_error(struct sock *sk, struct sk_buff *skb,
 	}
 
 send:
-	quic_outq_transmit_close(sk, cb->errframe, cb->errcode, cb->level);
+	quic_outq_transmit_close(sk, cb->errframe, cb->errcode);
 	kfree_skb(skb);
 	return err;
 }
@@ -1521,7 +1544,7 @@ static int quic_packet_backlog_tail(struct sock *sk, struct sk_buff *skb)
 	int len = skb->truesize;
 
 	if (sk_rmem_alloc_get(sk) + len > sk->sk_rcvbuf ||
-	    !__sk_rmem_schedule(sk, len, false)) {
+	    !quic_sk_rmem_schedule(sk, len)) {
 		QUIC_INC_STATS(sock_net(sk), QUIC_MIB_PKT_RCVDROP);
 		kfree_skb(skb);
 		return -ENOBUFS;
@@ -1545,6 +1568,7 @@ static int quic_packet_handshake_header_process(struct sock *sk,
 	struct quic_skb_cb *cb = QUIC_SKB_CB(skb);
 	bool is_serv = quic_is_serv(sk);
 	u32 len = skb->len, version;
+	struct quic_crypto *crypto;
 	struct quic_data token;
 	u64 length;
 	int err;
@@ -1565,12 +1589,14 @@ static int quic_packet_handshake_header_process(struct sock *sk,
 	/* Read Packet Type. */
 	type = quic_packet_version_get_type(version, type);
 	if (version != packet->version) {
-		/* Version negotiation is already complete on this non-listen
-		 * socket; skip the packet if the negotiated version is
-		 * unsupported.
+		/* Adopt a compatible version only until Handshake keys confirm
+		 * it; otherwise a forged Initial could repoint keys and version
+		 * with no restore when its payload fails to decrypt.
 		 */
+		crypto = quic_crypto(sk, QUIC_CRYPTO_HANDSHAKE);
 		if (type != QUIC_PACKET_INITIAL ||
-		    !quic_packet_compatible_versions(version))
+		    !quic_packet_compatible_versions(version) ||
+		    crypto->recv_ready || crypto->discarded)
 			return -EINVAL;
 		if (quic_packet_deferred_schedule(skb))
 			return -EINPROGRESS;
@@ -1582,12 +1608,14 @@ static int quic_packet_handshake_header_process(struct sock *sk,
 	}
 	switch (type) {
 	case QUIC_PACKET_INITIAL:
-		if (!quic_crypto(sk, QUIC_CRYPTO_INITIAL)->recv_ready)
-			return -EINVAL;
 		err = quic_packet_get_token(&token, &p, &len); /* Read Token. */
 		if (err)
 			return err;
 		packet->level = QUIC_CRYPTO_INITIAL;
+		if (!quic_crypto(sk, QUIC_CRYPTO_INITIAL)->recv_ready) {
+			err = -ENOKEY;
+			goto out;
+		}
 		if (!is_serv && token.len) {
 			/* rfc9000#section-17.2.2:
 			 *
@@ -1633,12 +1661,39 @@ static int quic_packet_handshake_header_process(struct sock *sk,
 		return -EINVAL;
 	}
 
+out:
 	/* Read Payload Length. */
 	if (!quic_get_var(&p, &len, &length) || length > (u64)len)
 		return -EINVAL;
 	cb->length = (u16)length;
 	cb->number_offset = (u16)(p - skb->data);
-	return 0;
+	return err;
+}
+
+/* Send or schedule ACKs and re-arm the receive-side timers after processing. */
+static void quic_packet_process_done(struct sock *sk, bool ack_immediate,
+				     bool ack_eliciting, gfp_t gfp)
+{
+	struct quic_path_group *paths = quic_paths(sk);
+	struct quic_inqueue *inq = quic_inq(sk);
+
+	if (ack_immediate) {
+		quic_outq_transmit(sk, gfp);
+		goto out;
+	}
+	if (inq->sack_flag == QUIC_SACK_FLAG_NONE && ack_eliciting) {
+		/* Delay ACK to bundle it with TLS messages from userspace. */
+		quic_timer_reset(sk, QUIC_TIMER_SACK, inq->max_ack_delay);
+		inq->sack_flag = QUIC_SACK_FLAG_XMIT;
+	}
+out:
+	/* rfc9000#section-10.1: restart idle timer for a processed packet. */
+	if (inq->sack_flag == QUIC_SACK_FLAG_NONE)
+		quic_timer_reset(sk, QUIC_TIMER_IDLE, inq->timeout);
+	/* Shared path timer: keepalive when not ALT probing. */
+	if (!quic_path_alt_state(paths, QUIC_PATH_ALT_PROBING))
+		quic_timer_reset(sk, QUIC_TIMER_PATH,
+				paths->keepalive_interval);
 }
 
 /* Process an incoming long-header QUIC packet during the handshake phase. This
@@ -1648,11 +1703,10 @@ static int quic_packet_handshake_header_process(struct sock *sk,
 static int quic_packet_handshake_process(struct sock *sk, struct sk_buff *skb,
 					 gfp_t gfp)
 {
-	bool ack_eliciting = false, ack_immediate = false;
+	bool ack_eliciting = false, ack_immediate = false, accepted = false;
 	struct quic_path_group *paths = quic_paths(sk);
 	struct quic_packet *packet = quic_packet(sk);
 	struct quic_skb_cb *cb = QUIC_SKB_CB(skb);
-	struct quic_inqueue *inq = quic_inq(sk);
 	struct quic_cong *cong = quic_cong(sk);
 	bool is_serv = quic_is_serv(sk);
 	struct net *net = sock_net(sk);
@@ -1661,6 +1715,7 @@ static int quic_packet_handshake_process(struct sock *sk, struct sk_buff *skb,
 	struct quic_crypto *crypto;
 	struct quic_pnspace *space;
 	struct udphdr *uh;
+	s64 prev_max_pn;
 	int err = 0;
 
 	if (cb->errcode) /* Re-entered after backlog scheduling. */
@@ -1706,6 +1761,10 @@ static int quic_packet_handshake_process(struct sock *sk, struct sk_buff *skb,
 		 */
 		err = quic_packet_handshake_header_process(sk, skb, gfp);
 		if (err) {
+			if (err == -ENOKEY) {
+				QUIC_INC_STATS(net, QUIC_MIB_PKT_INVHDRDROP);
+				goto next;
+			}
 			if (err != -EINPROGRESS) {
 				QUIC_INC_STATS(net, QUIC_MIB_PKT_INVHDRDROP);
 				cb->level = packet->level;
@@ -1759,6 +1818,7 @@ static int quic_packet_handshake_process(struct sock *sk, struct sk_buff *skb,
 		/* Use packet arrival time as current (may be from backlog). */
 		space->time = cb->time;
 		cong->time = cb->time;
+		prev_max_pn = space->max_pn_seen;
 		err = quic_pnspace_check(space, cb->number);
 		if (err) {
 			if (err > 0) { /* ACK if PN already marked. */
@@ -1781,6 +1841,8 @@ static int quic_packet_handshake_process(struct sock *sk, struct sk_buff *skb,
 			QUIC_INC_STATS(net, QUIC_MIB_PKT_INVFRMDROP);
 			break;
 		}
+		if (quic_is_closed(sk)) /* Drain after a CLOSE frame. */
+			goto out;
 		/* Mark packet number as received for ACK generation. */
 		err = quic_pnspace_mark(space, cb->number, gfp);
 		if (err)
@@ -1802,28 +1864,20 @@ static int quic_packet_handshake_process(struct sock *sk, struct sk_buff *skb,
 		/* Increase anti-amplification credit if not validated. */
 		paths->ampl_rcvlen += cb->number_offset + cb->length;
 		if (cb->level == QUIC_CRYPTO_HANDSHAKE) {
-			/* rfc9000#section-8.1:
-			 *
-			 * Once an endpoint has successfully processed a
-			 * Handshake packet from the peer, it can consider the
-			 * peer address to have been validated.
-			 *
-			 * On the server this is PeerCompletedAddressValidation
-			 * (rfc9002#appendix-A.8), so set validated here.  On
-			 * the client, PeerCompletedAddressValidation requires a
-			 * Handshake ACK or handshake confirmation, so validated
-			 * is set when has_sack or on HANDSHAKE_DONE.
-			 *
-			 * Clean up transmitted initial packets on both sides.
+			/* paths->validated is role-specific: a server
+			 * validates the client's address by processing
+			 * a Handshake packet (rfc9000#section-8.1); a
+			 * client tracks PeerCompletedAddressValidation
+			 * (rfc9002#appendix-A.8), set on a Handshake
+			 * ACK (has_sack) or HANDSHAKE_DONE.
 			 */
 			if (quic_is_serv(sk) || packet->has_sack)
 				paths->validated = 1;
-			if (quic_crypto(sk, QUIC_CRYPTO_INITIAL)->recv_ready)
-				quic_outq_space_discard(sk, QUIC_CRYPTO_INITIAL,
-							gfp);
+			quic_outq_space_discard(sk, QUIC_CRYPTO_INITIAL, gfp);
 		}
 
 skip:
+		accepted = true; /* Accepted at least one packet. */
 		if (packet->has_sack) {
 			/* rfc9002#section-6:
 			 *
@@ -1850,7 +1904,11 @@ skip:
 		if (!packet->ack_eliciting)
 			goto next; /* No ACK-eliciting frame: skip ACK. */
 
-		if (packet->ack_immediate || cb->number < space->max_pn_seen)
+		/* rfc9000#section-13.2.1: ACK at once if out of order - below
+		 * the highest PN, or above it past next expected one (a gap).
+		 */
+		if (packet->ack_immediate || cb->number < space->max_pn_seen ||
+		    cb->number > prev_max_pn + 1)
 			ack_immediate = true;
 
 		/* On server, don't arm ACK timer for Initial; next handshake
@@ -1879,6 +1937,7 @@ skip:
 		}
 next:
 		err = 0;
+		cb->sync = 0; /* Re-derive sync crypto per coalesced packet. */
 		cb->resume = 0; /* Clear resume for next decryption */
 		/* Reset to mark header decryption incomplete. */
 		cb->number_len = 0;
@@ -1894,45 +1953,33 @@ next:
 		paths->blocked = 0;
 		quic_outq_update_loss_timer(sk);
 	}
-	if (ack_immediate) {
-		quic_outq_transmit(sk, gfp);
-		goto out;
-	}
-	if (inq->sack_flag == QUIC_SACK_FLAG_NONE && ack_eliciting) {
-		/* ACKs are not sent immediately, as they are typically bundled
-		 * with other TLS messages from userspace. If userspace doesn't
-		 * send anything, start the ack_delay timer to ensure ACKs are
-		 * eventually transmitted.
-		 */
-		quic_timer_reset(sk, QUIC_TIMER_SACK, inq->max_ack_delay);
-		inq->sack_flag = QUIC_SACK_FLAG_XMIT;
-	}
-out:
-	quic_timer_reset(sk, QUIC_TIMER_PATH, paths->keepalive_interval);
-
+	if (accepted)
+		quic_packet_process_done(sk, ack_immediate, ack_eliciting, gfp);
 	if (err)
 		return quic_packet_process_error(sk, skb, err);
+out:
 	consume_skb(skb);
 	return 0;
 }
 
-/* Check if the packet arrived on an alternate path. If so and no alternate
- * connection ID is available, sends a RETIRE_CONNECTION_ID frame to request a
- * new one.
+/* Detect the arrival path for every packet so responses go back on the same
+ * path. Act on migration only for the latest PN seen: if it arrived on an
+ * alternate path and no alternate connection ID is available, send a
+ * RETIRE_CONNECTION_ID frame to request a new one.
  */
 static int quic_packet_path_alt_detect(struct sock *sk, struct sk_buff *skb,
 				       gfp_t gfp)
 {
+	struct quic_pnspace *space = quic_pnspace(sk, QUIC_CRYPTO_APP);
 	struct quic_conn_id_set *source = quic_source(sk);
 	struct quic_conn_id_set *dest = quic_dest(sk);
 	struct quic_packet *packet = quic_packet(sk);
 	struct quic_skb_cb *cb = QUIC_SKB_CB(skb);
 	u64 seqno;
 
-	/* Detect alternate path if migration occurred. */
 	cb->path = quic_path_detect_alt(quic_paths(sk), &packet->daddr,
 					&packet->saddr, sk);
-	if (!cb->path ||
+	if (cb->number < space->max_pn_seen || !cb->path ||
 	    quic_conn_id_select_alt(dest, cb->seqno == source->active->number))
 		return 0;
 
@@ -1990,16 +2037,15 @@ static void quic_packet_path_alt_process(struct sock *sk, struct sk_buff *skb,
 
 /* Final processing steps for a 1-RTT QUIC packet. */
 static int quic_packet_app_process_done(struct sock *sk, struct sk_buff *skb,
-					gfp_t gfp)
+					s64 prev_max_pn, gfp_t gfp)
 {
 	struct quic_pnspace *space = quic_pnspace(sk, QUIC_CRYPTO_APP);
 	struct quic_stream_table *streams = quic_streams(sk);
-	struct quic_path_group *paths = quic_paths(sk);
 	struct quic_packet *packet = quic_packet(sk);
 	struct quic_skb_cb *cb = QUIC_SKB_CB(skb);
 	struct quic_inqueue *inq = quic_inq(sk);
 	s64 max_bidi, max_uni;
-	u8 frame;
+	u16 type;
 
 	/* Only process migration on the latest PN seen. */
 	if (cb->number == space->max_pn_seen)
@@ -2020,14 +2066,14 @@ static int quic_packet_app_process_done(struct sock *sk, struct sk_buff *skb,
 		 * pending flag on send failure so a later packet retries.
 		 */
 		if (max_uni) {
-			frame = QUIC_FRAME_MAX_STREAMS_UNI;
-			if (quic_outq_transmit_frame(sk, frame, &max_uni, 0,
+			type = QUIC_FRAME_MAX_STREAMS_UNI;
+			if (quic_outq_transmit_frame(sk, type, &max_uni, 0,
 						     true, gfp))
 				streams->recv.uni_pending = 1;
 		}
 		if (max_bidi) {
-			frame = QUIC_FRAME_MAX_STREAMS_BIDI;
-			if (quic_outq_transmit_frame(sk, frame, &max_bidi, 0,
+			type = QUIC_FRAME_MAX_STREAMS_BIDI;
+			if (quic_outq_transmit_frame(sk, type, &max_bidi, 0,
 						     true, gfp))
 				streams->recv.bidi_pending = 1;
 		}
@@ -2036,8 +2082,11 @@ static int quic_packet_app_process_done(struct sock *sk, struct sk_buff *skb,
 	if (!packet->ack_eliciting)
 		goto out; /* No ACK-eliciting frame: skip ACK. */
 
+	/* rfc9000#section-13.2.1: ACK at once if out of order - below the
+	 * highest PN, or above it past next expected one (a gap).
+	 */
 	if (packet->ack_immediate || cb->number < space->max_pn_seen ||
-	    cb->path) {
+	    cb->number > prev_max_pn + 1 || cb->path) {
 		space->need_sack = 1; /* ACK needed for this packet space. */
 		space->sack_path = cb->path; /* ACK on same path as packet. */
 		space->sack_pending = 0;
@@ -2053,26 +2102,9 @@ static int quic_packet_app_process_done(struct sock *sk, struct sk_buff *skb,
 	space->sack_pending = 1;
 
 out:
-	if (quic_is_established(sk)) {
-		/* If connection is established, send ACKs immediately.  Reuse
-		 * ack_delay as an idle timer.
-		 */
-		if (inq->sack_flag == QUIC_SACK_FLAG_NONE)
-			quic_timer_reset(sk, QUIC_TIMER_IDLE, inq->timeout);
-		quic_outq_transmit(sk, gfp);
-	} else if (inq->sack_flag == QUIC_SACK_FLAG_NONE) {
-		/* If not yet established, ACKs are not sent immediately, as
-		 * they are typically bundled with other TLS messages from
-		 * userspace. If userspace doesn't send anything, start the
-		 * ack_delay timer to ensure ACKs are eventually transmitted.
-		 */
-		inq->sack_flag = QUIC_SACK_FLAG_XMIT;
-		quic_timer_reset(sk, QUIC_TIMER_SACK, inq->max_ack_delay);
-	}
-	/* Shared path timer: keepalive when not ALT probing. */
-	if (!quic_path_alt_state(paths, QUIC_PATH_ALT_PROBING))
-		quic_timer_reset(sk, QUIC_TIMER_PATH,
-				 paths->keepalive_interval);
+	/* If connection is established, send ACKs immediately. */
+	quic_packet_process_done(sk, quic_is_established(sk),
+				 packet->ack_eliciting, gfp);
 	consume_skb(skb);
 	return 0;
 }
@@ -2088,6 +2120,7 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 	struct net *net = sock_net(sk);
 	struct quic_frame frame = {};
 	u8 taglen, key_phase;
+	s64 prev_max_pn;
 	int err = 0;
 
 	if (cb->errcode) /* Re-entered after backlog scheduling. */
@@ -2149,6 +2182,7 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 	if (!taglen) { /* Indicates disable_1rtt_encryption was negotiated. */
 		cb->number_len = quic_hdr(skb)->pnl + 1;
 		cb->resume = 1;
+		cb->crypto_err = 0;
 	}
 	/* Associate skb with sk to ensure sk is valid during async decryption
 	 * completion.
@@ -2176,6 +2210,14 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 			return err;
 		}
 		QUIC_INC_STATS(net, QUIC_MIB_PKT_DECDROP);
+		/* rfc9000#section-10.3.1:
+		 *
+		 * The comparison MUST be performed when the first packet in
+		 * an incoming datagram either cannot be associated with a
+		 * connection or cannot be decrypted.
+		 */
+		if (!quic_packet_stateless_reset_process(sk, skb, gfp))
+			return 0;
 		goto err;
 	}
 	if (cb->key_update) {
@@ -2206,6 +2248,7 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 	/* Use packet arrival time as current (may be from backlog). */
 	space->time = cb->time;
 	quic_cong(sk)->time = cb->time;
+	prev_max_pn = space->max_pn_seen;
 	err = quic_pnspace_check(space, cb->number);
 	if (err) {
 		if (err > 0) { /* ACK if PN already marked. */
@@ -2217,12 +2260,9 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 		goto err;
 	}
 
-	if (cb->number >= space->max_pn_seen) {
-		/* Only detect migration on the latest PN seen. */
-		err = quic_packet_path_alt_detect(sk, skb, gfp);
-		if (err)
-			goto err;
-	}
+	err = quic_packet_path_alt_detect(sk, skb, gfp);
+	if (err)
+		goto err;
 
 	/* Prepare a 'coalesced' frame for parsing and processing. */
 	frame.data = skb->data + cb->number_offset + cb->number_len;
@@ -2234,6 +2274,11 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 	if (err) {
 		QUIC_INC_STATS(net, QUIC_MIB_PKT_INVFRMDROP);
 		goto err;
+	}
+	cb->path = frame.path; /* A PATH_RESPONSE may have swapped paths. */
+	if (quic_is_closed(sk)) { /* Drain after a CLOSE frame. */
+		consume_skb(skb);
+		return 0;
 	}
 	/* Mark packet number as received for ACK generation. */
 	err = quic_pnspace_mark(space, cb->number, gfp);
@@ -2250,7 +2295,7 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 	quic_pnspace_inc_ecn_local(space, quic_get_msg_ecn(skb));
 
 out:
-	return quic_packet_app_process_done(sk, skb, gfp);
+	return quic_packet_app_process_done(sk, skb, prev_max_pn, gfp);
 
 err:
 	return quic_packet_process_error(sk, skb, err);
@@ -2325,6 +2370,17 @@ static void quic_packet_deferred_work(struct work_struct *work)
 
 #define QUIC_MAX_ECN_PROBES	3
 
+static u8 *quic_packet_put_frags(u8 *p, struct quic_frame *frame)
+{
+	struct quic_frame_frag *head = frame->flist->next, *frag = head;
+
+	do {
+		p = quic_put_data(p, frag->data, frag->dlen);
+		frag = frag->next;
+	} while (frag != head);
+	return p;
+}
+
 static void quic_packet_pack_frames(struct sock *sk, struct sk_buff *skb,
 				    struct quic_packet_sent *sent, u16 off)
 {
@@ -2334,7 +2390,6 @@ static void quic_packet_pack_frames(struct sock *sk, struct sk_buff *skb,
 	struct quic_skb_cb *cb = QUIC_SKB_CB(skb);
 	struct quic_frame *frame, *next;
 	u64 now = quic_ktime_get_us();
-	struct quic_frame_frag *frag;
 	struct quic_pnspace *space;
 	u8 *p = skb->data + off;
 	s64 number;
@@ -2355,8 +2410,8 @@ static void quic_packet_pack_frames(struct sock *sk, struct sk_buff *skb,
 		list_del(&frame->list);
 		/* Write main frame data and appended fragments. */
 		p = quic_put_data(p, frame->data, frame->dlen);
-		for (frag = frame->flist; frag; frag = frag->next)
-			p = quic_put_data(p, frag->data, frag->dlen);
+		if (frame->flist)
+			p = quic_packet_put_frags(p, frame);
 		pr_debug("%s: num=%llu type=%u len=%u frame_len=%u level=%u\n",
 			 __func__, number, frame->type, skb->len, frame->len,
 			 packet->level);
@@ -2758,7 +2813,7 @@ void quic_packet_mss_update(struct sock *sk, u32 mss)
 /* Perform routing for the QUIC packet on the specified path, update header
  * length and MSS accordingly, reset path and start PMTU timer.
  */
-int quic_packet_route(struct sock *sk)
+static int quic_packet_route(struct sock *sk)
 {
 	struct quic_path_group *paths = quic_paths(sk);
 	struct quic_packet *packet = quic_packet(sk);
@@ -2777,8 +2832,10 @@ int quic_packet_route(struct sock *sk)
 		     QUIC_PATH_MIN_PMTU, QUIC_PATH_MAX_PMTU);
 	quic_packet_mss_update(sk, pmtu - packet->hlen);
 
-	quic_path_pl_reset(paths);
-	quic_timer_reset(sk, QUIC_TIMER_PMTU, paths->plpmtud_interval);
+	if (!quic_is_listen(sk)) {
+		quic_path_pl_reset(paths);
+		quic_timer_reset(sk, QUIC_TIMER_PMTU, paths->plpmtud_interval);
+	}
 	return 0;
 }
 

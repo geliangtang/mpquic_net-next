@@ -10,7 +10,9 @@
  *    Xin Long <lucien.xin@gmail.com>
  */
 
+#ifndef LINUX_KERNEL_NO_f3d93817fba3
 #include <net/proto_memory.h>
+#endif
 
 #include "socket.h"
 
@@ -54,30 +56,31 @@ void quic_inq_flow_control(struct sock *sk, struct quic_stream *stream,
 {
 	struct quic_pnspace *space = quic_pnspace(sk, QUIC_CRYPTO_APP);
 	struct quic_inqueue *inq = quic_inq(sk);
-	u8 frame, transmit = 0;
+	u8 transmit = 0;
 	u64 max_bytes;
 	u32 window;
+	u16 type;
 
 	if (!bytes)
 		return;
 
 	inq->bytes += bytes; /* Account for bytes read at connection. */
 
-	 /* Check and update connection-level flow control. */
+	/* Connection-level flow control. Shrink the window first so hysteresis
+	 * uses effective window; the max_bytes check guards the subtraction.
+	 */
 	window = inq->max_data;
-	if (inq->bytes + window - inq->max_bytes <
-	    max_t(u32, 1, (window >> QUIC_INQ_RWND_SHIFT)))
-		goto stream_out;
-
-	/* Reduce window increment if memory pressure detected. */
 	if (sk_under_memory_pressure(sk))
 		window >>= 1;
 	if (inq->max_bytes >= inq->bytes + window)
 		goto stream_out;
-	frame = QUIC_FRAME_MAX_DATA;
+	if (inq->bytes + window - inq->max_bytes <
+	    max_t(u32, 1, (window >> QUIC_INQ_RWND_SHIFT)))
+		goto stream_out;
+	type = QUIC_FRAME_MAX_DATA;
 	max_bytes = inq->max_bytes;
 	inq->max_bytes = inq->bytes + window;
-	if (quic_outq_transmit_frame(sk, frame, inq, 0, true, gfp)) {
+	if (quic_outq_transmit_frame(sk, type, inq, 0, true, gfp)) {
 		inq->max_bytes = max_bytes;
 		goto stream_out;
 	}
@@ -89,21 +92,21 @@ stream_out:
 
 	stream->recv.bytes += bytes; /* Account for bytes read at stream. */
 
-	/* Check and update stream-level flow control. */
-	window = stream->recv.window;
-	if (stream->recv.state >= QUIC_STREAM_RECV_STATE_RECVD ||
-	    stream->recv.bytes + window - stream->recv.max_bytes <
-	    max_t(u32, 1, (window >> QUIC_INQ_RWND_SHIFT)))
+	/* Check and update stream-level flow control (see the note above). */
+	if (stream->recv.state >= QUIC_STREAM_RECV_STATE_SIZE_KNOWN)
 		goto out;
-
+	window = stream->recv.window;
 	if (sk_under_memory_pressure(sk))
 		window >>= 1;
 	if (stream->recv.max_bytes >= stream->recv.bytes + window)
 		goto out;
-	frame = QUIC_FRAME_MAX_STREAM_DATA;
+	if (stream->recv.bytes + window - stream->recv.max_bytes <
+	    max_t(u32, 1, (window >> QUIC_INQ_RWND_SHIFT)))
+		goto out;
+	type = QUIC_FRAME_MAX_STREAM_DATA;
 	max_bytes = stream->recv.max_bytes;
 	stream->recv.max_bytes = stream->recv.bytes + window;
-	if (quic_outq_transmit_frame(sk, frame, stream, 0, true, gfp)) {
+	if (quic_outq_transmit_frame(sk, type, stream, 0, true, gfp)) {
 		stream->recv.max_bytes = max_bytes;
 		goto out;
 	}
@@ -134,7 +137,7 @@ static bool quic_inq_stream_tail(struct sock *sk, struct quic_stream *stream,
 	 */
 	overlap = stream->recv.offset - frame->offset;
 	if (overlap) { /* Drop overlapping prefix and fix memory accounting. */
-		quic_frame_rx_trim(frame, overlap);
+		quic_frame_rx_trim(frame, overlap, gfp);
 		quic_inq_data_rfree(overlap, sk);
 	}
 	stream->recv.offset += frame->bytes; /* Advance receive offset. */
@@ -275,7 +278,7 @@ int quic_inq_stream_recv(struct sock *sk, struct quic_frame *frame,
 	if (stream->recv.offset < offset)
 		rcvbuf = QUIC_RCVBUF_OOO_LIMIT(sk);
 	if (sk_rmem_alloc_get(sk) + frame->bytes > rcvbuf ||
-	    !__sk_rmem_schedule(sk, frame->bytes, false)) {
+	    !quic_sk_rmem_schedule(sk, frame->bytes)) {
 		QUIC_INC_STATS(net, QUIC_MIB_FRM_RCVBUFDROP);
 		return -ENOBUFS;
 	}
@@ -411,7 +414,7 @@ static void quic_inq_handshake_tail(struct sock *sk, struct quic_frame *frame,
 
 	overlap = crypto->recv_offset - frame->offset;
 	if (overlap) {
-		quic_frame_rx_trim(frame, overlap);
+		quic_frame_rx_trim(frame, overlap, gfp);
 		quic_inq_data_rfree(overlap, sk);
 	}
 	crypto->recv_offset += frame->bytes;
@@ -460,6 +463,7 @@ static void quic_inq_handshake_tail(struct sock *sk, struct quic_frame *frame,
 
 		if (ticket->len < length + 4)
 			goto out;
+		ticket->len = length + 4;
 		/* Full TLS message available; mark ticket ready. */
 		crypto->ticket_ready = 1;
 		/* Notify userspace with the full ticket message. Applications
@@ -531,7 +535,7 @@ int quic_inq_handshake_recv(struct sock *sk, struct quic_frame *frame,
 	if (crypto_offset < offset)
 		rcvbuf = QUIC_RCVBUF_OOO_LIMIT(sk);
 	if (sk_rmem_alloc_get(sk) + frame->bytes > rcvbuf ||
-	    !__sk_rmem_schedule(sk, frame->bytes, false)) {
+	    !quic_sk_rmem_schedule(sk, frame->bytes)) {
 		/* rfc9000#section-7.5:
 		 *
 		 * If an endpoint's buffer is exceeded during the handshake, it
@@ -618,16 +622,21 @@ void quic_inq_get_param(struct sock *sk, struct quic_transport_param *p)
 /* Configure inqueue from transport parameters. */
 void quic_inq_set_param(struct sock *sk, struct quic_transport_param *p)
 {
+	struct quic_packet *packet = quic_packet(sk);
 	struct quic_inqueue *inq = quic_inq(sk);
+	int rcvbuf;
 
 	if (p->remote) {
-		if (p->max_idle_timeout &&
-		    (!inq->max_idle_timeout ||
-		     p->max_idle_timeout < inq->max_idle_timeout))
-			inq->timeout = p->max_idle_timeout;
+		if (!inq->max_idle_timeout || !p->max_idle_timeout)
+			inq->timeout = inq->max_idle_timeout +
+				       p->max_idle_timeout;
+		else
+			inq->timeout = min(inq->max_idle_timeout,
+					   p->max_idle_timeout);
 
+		packet->taglen = QUIC_TAG_LEN;
 		if (inq->disable_1rtt_encryption && p->disable_1rtt_encryption)
-			quic_packet(sk)->taglen = 0;
+			packet->taglen = 0;
 		return;
 	}
 
@@ -644,8 +653,16 @@ void quic_inq_set_param(struct sock *sk, struct quic_transport_param *p)
 
 	inq->timeout = inq->max_idle_timeout;
 	inq->max_bytes = inq->max_data;
-	if (!(sk->sk_userlocks & SOCK_RCVBUF_LOCK))
-		WRITE_ONCE(sk->sk_rcvbuf, (int)p->max_data * 4);
+
+	if (sk->sk_userlocks & SOCK_RCVBUF_LOCK)
+		return;
+
+	/* Derive sk_rcvbuf from max_data, clamped to the sysctl_quic_rmem[]
+	 * min/max so a tiny max_data cannot drop it below a single packet.
+	 */
+	rcvbuf = clamp_t(int, p->max_data * 4, READ_ONCE(sysctl_quic_rmem[0]),
+			 READ_ONCE(sysctl_quic_rmem[2]));
+	WRITE_ONCE(sk->sk_rcvbuf, rcvbuf);
 }
 
 /* Process an incoming QUIC event and handle it for delivery. */
@@ -664,7 +681,7 @@ int quic_inq_event_recv(struct sock *sk, u8 event, void *data, u32 len,
 		return 0;  /* Event type not subscribed by user. */
 
 	if (sk_rmem_alloc_get(sk) + 1 + len > sk->sk_rcvbuf ||
-	    !__sk_rmem_schedule(sk, 1 + len, false)) {
+	    !quic_sk_rmem_schedule(sk, 1 + len)) {
 		pr_debug("%s: nobuf: %u, len: %u\n", __func__, event, len);
 		return -ENOBUFS;
 	}
@@ -701,7 +718,7 @@ int quic_inq_dgram_recv(struct sock *sk, struct quic_frame *frame)
 	struct list_head *head;
 
 	if (sk_rmem_alloc_get(sk) + frame->bytes > sk->sk_rcvbuf ||
-	    !__sk_rmem_schedule(sk, frame->bytes, false)) {
+	    !quic_sk_rmem_schedule(sk, frame->bytes)) {
 		QUIC_INC_STATS(sock_net(sk), QUIC_MIB_FRM_RCVBUFDROP);
 		return -ENOBUFS;
 	}

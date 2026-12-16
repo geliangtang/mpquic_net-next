@@ -1006,6 +1006,7 @@ static int test_handshake(int *connectfd_p, int *acceptfd_p)
 		return -1;
 	if (send_abnormal_client_hello(connectfd))
 		return -1;
+	close(connectfd);
 	close_sockets(sockfd[0], sockfd[2]);
 	printf("[] Handshake with ALPN demux (abnormal Client Hello)\n");
 
@@ -1386,7 +1387,7 @@ static int test_stream(int connectfd, int acceptfd)
 
 static int test_connection(int connectfd, int acceptfd)
 {
-	struct quic_connection_id_info info;
+	struct quic_connection_id_info info = {};
 	struct sockaddr_storage sa;
 	unsigned int optlen;
 	uint32_t flags;
@@ -1419,7 +1420,7 @@ static int test_connection(int connectfd, int acceptfd)
 	printf("[] Reject invalid active source CID (must exist)\n");
 
 	optlen = sizeof(info);
-	info.prior_to = 3;
+	info.prior_to = 2;
 	info.active = 5;
 	info.dest = 0;
 	if (setopt_fail(connectfd, QUIC_SOCKOPT_CONNECTION_ID, &info, optlen))
@@ -1455,7 +1456,7 @@ static int test_connection(int connectfd, int acceptfd)
 	printf("[] Reject invalid active destination CID (must exist)\n");
 
 	optlen = sizeof(info);
-	info.prior_to = 3;
+	info.prior_to = 2;
 	info.active = 5;
 	info.dest = 1;
 	if (setopt_fail(connectfd, QUIC_SOCKOPT_CONNECTION_ID, &info, optlen))
@@ -1488,11 +1489,10 @@ static int test_connection(int connectfd, int acceptfd)
 	if (setopt_pass(connectfd, QUIC_SOCKOPT_CONNECTION_MIGRATION, &sa,
 			optlen))
 		return -1;
-	change_port(&sa);
 	if (setopt_fail(connectfd, QUIC_SOCKOPT_CONNECTION_MIGRATION, &sa,
 			optlen))
 		return -1;
-	printf("[] Reject migration when another migration already pending\n");
+	printf("[] Reject migration to the in-progress or current address\n");
 
 	sid = -1;
 	flags = MSG_QUIC_STREAM_NEW | MSG_QUIC_STREAM_FIN;
@@ -1561,9 +1561,9 @@ static int test_connection(int connectfd, int acceptfd)
 		return -1;
 	printf("[] Retrieve system-generated master key\n");
 
-	if (setopt_fail(acceptfd, QUIC_SOCKOPT_SESSION_TICKET, msg, 63))
+	if (setopt_fail(acceptfd, QUIC_SOCKOPT_SESSION_TICKET, msg, 17))
 		return -1;
-	printf("[] Reject too-small session ticket (<64 bytes)\n");
+	printf("[] Reject too-small session ticket (<18 bytes)\n");
 
 	if (setopt_fail(acceptfd, QUIC_SOCKOPT_SESSION_TICKET, msg, 4097))
 		return -1;
@@ -1593,7 +1593,7 @@ static int test_connection(int connectfd, int acceptfd)
 
 static int test_notification(int connectfd, int acceptfd)
 {
-	struct quic_connection_id_info cinfo;
+	struct quic_connection_id_info cinfo = {};
 	struct quic_event_option event;
 	struct quic_stream_info info;
 	struct quic_errinfo errinfo;
